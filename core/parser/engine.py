@@ -97,13 +97,17 @@ SITE_MISS_KEEP_DAYS = 7
 ALIKE = 6
 
 
-def _picture_hash(path) -> str:
+def _picture_hash(path, settings=None) -> str:
     """The pHash of a picture made for the services ("" — it cannot be read: then it is not compared)."""
     try:
         import imagehash
         from PIL import Image
-        with Image.open(path) as picture:
-            return str(imagehash.phash(picture.convert("RGB")))
+        from core.tagger.hashing import STILL_DECODERS, skip_big_dimensions
+        with STILL_DECODERS, Image.open(path) as picture:
+            if skip_big_dimensions(path, *picture.size, settings):
+                return ""
+            with picture.convert("RGB") as rgb:
+                return str(imagehash.phash(rgb))
     except Exception as exc:  # an odd copy: the service is still asked with it
         import logging
         logging.getLogger("local_booru.parser").info("pHash картинки для поиска не посчитан: %s: %s",
@@ -122,6 +126,7 @@ class FileJob:
     index: int
     original_path: str           # identity used in the database
     existing_media: str = ""     # NO_MATCH retry: the managed copy that already exists
+    source_match: Match | None = None  # verified post supplied by the importer for these bytes
 
 
 @dataclass
@@ -257,7 +262,7 @@ class ParserEngine:
             made = self._upload_copy(ticket.state, style)
             if made is not None:
                 ticket.uploads[style] = made
-                ticket.upload_hashes[style] = _picture_hash(made)
+                ticket.upload_hashes[style] = _picture_hash(made, self.ctx.settings)
         ticket.upload = ticket.uploads.get(START) or next(iter(ticket.uploads.values()), None)
         return ticket.upload is not None
 
@@ -465,7 +470,7 @@ class ParserEngine:
                     if ticket.upload == upload:
                         ticket.upload = restored
                     ticket.uploads[style] = restored
-                    ticket.upload_hashes[style] = _picture_hash(restored)
+                    ticket.upload_hashes[style] = _picture_hash(restored, self.ctx.settings)
                 upload = restored
                 continue
             ticket.asked.setdefault(service.name, []).append(style)
@@ -670,6 +675,8 @@ class ParserEngine:
             return self._adding_state(job, missing, started) if lanes else self._add_sites(job, missing, started)
         md5 = self._file_md5(path)
         if not md5:
+            if not path.exists():
+                return FileResult(path, "skip", "исходный файл исчез")
             log("не удалось прочитать файл")
             return FileResult(path, "error", "файл не читается")
         blocked = self._blocked(md5)
@@ -699,6 +706,9 @@ class ParserEngine:
                 self._say(state, f"MD5 из поста-источника: {site_md5}")
                 with STEPS.timed(AFTER_SOURCE_MD5):
                     matches = self._md5_everywhere(site_md5, state, method="site_md5")
+        if job.source_match:
+            source_host = job.source_match.post.site
+            matches = [job.source_match] + [match for match in matches if match.post.site != source_host]
         if not matches:
             matches = self._filename_hints(state)
         if not matches:
@@ -1101,7 +1111,7 @@ class ParserEngine:
             return []
         from core.tagger.hashing import danbooru_pixel_hash
         with STEPS.timed(AFTER_PIXEL_HASH):
-            pixel_hash = norm_md5(danbooru_pixel_hash(state.path))
+            pixel_hash = norm_md5(danbooru_pixel_hash(state.path, self.ctx.settings, self.ctx.log))
         if not pixel_hash or pixel_hash == state.md5:       # animated files: the hash is the file's MD5
             return []
         given = time.perf_counter()

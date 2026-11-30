@@ -23,7 +23,8 @@ from core.parser.http import HttpFailure, UploadUnavailable
 from core.parser.models import Candidate, ReverseOutcome
 from core.parser.reverse.base import ReverseService
 from core.parser.sites.base import SiteUnavailable
-from core.parser.util import json_body, looks_like_cloudflare, short
+from core.parser.sites.danbooru import _response_is_atf_challenge
+from core.parser.util import json_body, looks_like_cloudflare
 
 GAP = 5.0                 # seconds between two searches (ATF is a small site — gently)
 MAX_GAP = 180.0           # «просит реже» again and again
@@ -32,6 +33,32 @@ ERRORS_BEFORE_OFF = 2     # error answers in a row (no answer between them) that
 REQUEST_UNFIT = (400, 404, 405, 406, 410, 501)  # the site does not offer image search: the same for every file
 UPLOAD_TYPES = (".jpg", ".jpeg", ".png")
 UPLOAD_MAX = 8 * 1024 * 1024
+
+_AUTH_ERRORS = {
+    "invalid api key": "ATF отклонил API-ключ",
+    "missing `login` or `api_key`": "ATF сообщает, что в запросе нет логина или API-ключа",
+    "requests can't include both an api key and a login cookie":
+        "ATF отклонил одновременную отправку API-ключа и cookie входа",
+    "api keys can only be used in json, xml, or atom requests":
+        "ATF сообщает, что формат запроса не поддерживает API-ключ",
+}
+
+
+def _html_response(response) -> bool:
+    content_type = str(response.headers.get("content-type", "")).lower()
+    return "html" in content_type or response.text[:1024].lstrip().lower().startswith(("<!doctype html", "<html"))
+
+
+def _auth_error(response) -> str:
+    status = f"HTTP {response.status_code}"
+    if _html_response(response):
+        if _response_is_atf_challenge(response):
+            return f"страница проверки ATF ({status})"
+        return f"{status}: ATF вернул страницу HTML вместо ответа API"
+    data = json_body(response)
+    message = str(data.get("message") or data.get("reason") or "").strip().rstrip(".").casefold() \
+        if isinstance(data, dict) else ""
+    return f"{status}: {_AUTH_ERRORS.get(message, 'ATF отклонил запрос к IQDB, причина не указана')}"
 
 
 class AtfIqdb(ReverseService):
@@ -71,9 +98,7 @@ class AtfIqdb(ReverseService):
         return max(GAP, self._gap)
 
     def per_minute(self) -> float:
-        host = super().per_minute()
-        mine = 60.0 / self.gap()
-        return min(host, mine) if host else mine
+        return super().per_minute(self.gap())
 
     def _throttled(self) -> None:
         self._gap = min(MAX_GAP, max(self.gap() * 2.0, GAP * 2.0))
@@ -122,17 +147,17 @@ class AtfIqdb(ReverseService):
                     self._last = time.monotonic()
         except HttpFailure as exc:
             return ReverseOutcome("failed", detail=exc.detail)
-        except SiteUnavailable as exc:        # the verification page could not be passed (danbooru.iqdb_query)
-            self.disable(f"не удалось пройти проверку ATF для поиска по картинке ({short(str(exc), 60)}) — до конца "
-                         "запуска не спрашиваю")
+        except SiteUnavailable:        # the verification page could not be passed (danbooru.iqdb_query)
+            self.disable("не удалось пройти проверку ATF для поиска по картинке — до конца запуска не спрашиваю")
             return ReverseOutcome("disabled", detail="проверка ATF")
         status = response.status_code
         if looks_like_cloudflare(response):
-            self.disable(f"Cloudflare (HTTP {status}) на ATF — открой ATF в браузере и обнови cookies через Companion")
+            self.disable(f"страница проверки Cloudflare на ATF (HTTP {status})")
             return ReverseOutcome("disabled", detail="Cloudflare")
         if status in (401, 403):
-            self.disable(f"HTTP {status}: проверь логин и API-ключ ATF в «Сайтах и ключах»")
-            return ReverseOutcome("disabled", detail=f"HTTP {status}")
+            detail = _auth_error(response)
+            self.disable(detail)
+            return ReverseOutcome("disabled", detail=detail)
         if status in (429, 503):
             self._throttled()
             if again < 2:
@@ -149,12 +174,16 @@ class AtfIqdb(ReverseService):
             return self._error(status)
         if status >= 500:
             return self._unreached(status)
+        if _html_response(response):
+            detail = f"страница проверки ATF (HTTP {status})" if _response_is_atf_challenge(response) \
+                else "ATF вернул страницу HTML вместо ответа API"
+            return self._error(status, what=detail)
         data = json_body(response)
-        if data is None:
-            return self._error(status, what="ответ не JSON: " + short(response.text, 60))
-        rows = data if isinstance(data, list) else data.get("posts") or data.get("results") or []
+        if isinstance(data, dict) and data.get("success") is False:
+            return self._error(status, what="ATF сообщил, что поиск не выполнен")
+        rows = data.get("posts", data.get("results", [])) if isinstance(data, dict) else data
         if not isinstance(rows, list):
-            return self._error(status, what="непонятный ответ: " + short(response.text, 60))
+            return self._error(status, what="неожиданный формат ответа ATF IQDB")
         self._answered()
         outcome = ReverseOutcome("complete")
         min_sim = self.min_similarity()

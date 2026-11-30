@@ -65,7 +65,6 @@ STREAMS_KEPT = 40
 ASK_AGAIN_AFTER = 20.0        # seconds: a stream's addresses asked of its player again at most this often
 PIECE_TRIES = 3
 PIECE_MAX = 96 * 1024 * 1024  # bytes of one part of a stream
-PLAYLIST_MAX = 4 * 1024 * 1024
 TIMEOUT = (15, 40)
 CHUNK = 256 * 1024
 KEEP_NAME = "video_progress.json"   # (v5.44.121) the one memory of the tab «Видео» (``video_watch.json`` before)
@@ -173,8 +172,7 @@ class Dub:
     @property
     def players(self) -> list:
         from core import video_dubs as Y
-        found = {p for e in self.episodes for p in e.links}
-        return [p for p in Y.ORDER if p in found]
+        return Y.order(list(dict.fromkeys(p for e in self.episodes for p in e.links)), 0)
 
     def episode(self, label: str):
         return next((e for e in self.episodes if e.label == str(label)), None)
@@ -383,8 +381,11 @@ def _page_title(key: str, address: str, root: Path, say, window) -> Title:
         if why:
             raise WatchError(why)
 
-    def fetch(link: str):                       # its pages (a series' episodes, its own): through the window's
-        return I.page_from_url(link, progress=lambda _text: None, window_fetch=window)    # browser at a robot check
+    parsed = urlparse(address)
+    origin = f"{parsed.scheme}://{parsed.netloc}/"
+
+    def fetch(link: str):
+        return I.page_from_url(link, progress=lambda _text: None, window_fetch=window, media_origin=origin)
     say(f"Читаю страницу тайтла на {site}…")
     try:
         page = fetch(address)
@@ -569,7 +570,7 @@ def public(title: Title, progress: dict | None = None) -> dict:
         players = dub.players
         dubs.append({
             "name": dub.name, "short": short_of(dub.name), "kind": dub.kind,
-            "players": [{"key": p, "name": Y.PLAYERS[p][0], "best": Y.PLAYERS[p][1],
+            "players": [{"key": p, "name": Y.player_name(p), "best": Y.player_height(p),
                          "count": sum(1 for e in dub.episodes if p in e.links)} for p in players],
             "have": sum(1 for e in dub.episodes if e.have in ("whole", "other")),
             "episodes": [{"n": e.label, "have": e.have, "players": [p for p in players if p in e.links],
@@ -579,7 +580,7 @@ def public(title: Title, progress: dict | None = None) -> dict:
     return {
         "key": title.key, "address": title.address, "site": SITE_NAME, "title": title.name,
         "alt": [str(o) for o in anime.get("other_titles") or [] if o and str(o) != title.name][:4],
-        "poster": catalog.cover_id(picture, title.address) if picture else "",
+        "poster": catalog.cover_id(picture, title.address, video=True) if picture else "",
         "ratings": ratings_of(anime, title.address),
         "facts": [[label, value] for label, value in facts_of(title)],
         "genres": _names(anime.get("genres"))[:12],
@@ -659,7 +660,7 @@ def _page_public(title: Title, progress: dict | None) -> dict:
     return {
         "key": title.key, "address": title.address, "site": title.site, "title": title.name,
         "alt": [str(o) for o in meta.get("alt_titles") or [] if o and str(o) != title.name][:4],
-        "poster": catalog.cover_id(picture, title.address) if picture else "",
+        "poster": catalog.cover_id(picture, title.address, video=True) if picture else "",
         "ratings": [{"name": title.site, "value": value, "url": title.address, "votes": votes}] if value else [],
         "facts": rows,
         "genres": [str(g) for g in meta.get("genres") or []][:12],
@@ -722,7 +723,7 @@ class Stream:
         if self.player == PAGE_PLAYER:
             return self.site or "Сайт"
         from core import video_dubs as Y
-        return Y.PLAYERS.get(self.player, (self.player,))[0]
+        return Y.player_name(self.player)
 
 
 _STREAMS: "OrderedDict[str, Stream]" = OrderedDict()
@@ -753,7 +754,7 @@ def open_stream(title: Title, dub_name: str, label: str, *, player: str = "", qu
         stream = Stream(token=secrets.token_urlsafe(18), key=title.key, dub=dub.name, label=episode.label,
                         group=episode.group, player=name, frame=episode.links[name], cap=cap,
                         resolver=title.found.resolve, skips=dict(episode.skips.get(name) or {}))
-        word = Y.PLAYERS[name][0]
+        word = Y.player_name(name)
         try:
             _resolve(stream)
         except (Y.DubError, H.StreamError, WatchError) as exc:
@@ -804,14 +805,42 @@ def _proxied(url: str) -> bool:
 
 
 def _resolve(stream: Stream) -> None:
+    previous = stream.session
+    try:
+        _resolve_stream(stream)
+    except BaseException:
+        if stream.session is not previous:
+            _close_session(stream.session)
+            stream.session = previous
+        raise
+    if previous is not stream.session:
+        _close_session(previous)
+
+
+def _close_session(session) -> None:
+    from core.video_embed_http import close_public_session
+    from core.video_stream_http import SafeSession
+    if isinstance(session, SafeSession):
+        session.close()
+        session = session.session
+    if session is not None:
+        close_public_session(session)
+        session.close()
+
+
+def _resolve_stream(stream: Stream) -> None:
     """The episode's video in its player now: a CVH file, or a stream of Kodik or AniLiberty with its parts;
     (v5.44.109) a page title's file or stream."""
     from core import video_dubs as Y
     if stream.player == PAGE_PLAYER:
         _resolve_page(stream)
         return
+    player = stream.player.partition("#")[0]
+    if player not in Y.PLAYERS:
+        _resolve_embed(stream)
+        return
     stream.session = _session(stream.frame)
-    if stream.player == "cvh":
+    if player == "cvh":
         every = Y.cvh_links(stream.session, stream.frame, stream.resolver.playlists)
         every = stream.resolver.real(stream.group, every,
                                      stream.session if not stream.cap or stream.cap > 1080 else None)
@@ -821,34 +850,61 @@ def _resolve(stream: Stream) -> None:
         stream.referer = Y.SITE + "/"
         stream.asked = time.time()
         return
-    if stream.player == "aniliberty":
+    if player == "aniliberty":
         every = stream.resolver.aniliberty_links(stream.frame)
         referer = "{0.scheme}://{0.netloc}/".format(urlparse(stream.frame))
-    elif stream.player == "kodik":
+    elif player == "kodik":
         every = Y.kodik_links(stream.session, stream.frame)
         referer = stream.frame
     else:
         raise WatchError(f"плеер {stream.player} программа не понимает")
     chosen = Y.within(every, stream.cap)
     plan = _plan(stream, chosen, referer)
-    if stream.player == "aniliberty" and plan.media.segments:
+    if player == "aniliberty" and plan.media.segments:
         Y.stream_way(stream.session, plan.media.segments[0].url, "AniLiberty")
     _take_plan(stream, plan, referer, chosen[0][0], [q for q, _ in every])
+
+
+def _resolve_embed(stream: Stream) -> None:
+    import requests
+    from core import video_dubs as Y
+    from core.video_embed_http import safe_public_session
+
+    # Discovery and playback share the same public-only network scope, including all segment requests.
+    stream.session = safe_public_session(requests.Session(), origin=Y.SITE + "/")
+    if hasattr(stream.resolver, "public_source"):
+        source = stream.resolver.public_source(stream.session, stream.frame, stream.cap)
+    else:
+        from core import video_embeds, video_extractor
+        try:
+            source = video_embeds.find_source(stream.session, stream.frame, Y.SITE + "/")
+            source.plan, source.url = video_extractor.for_playback(source.plan, source.url)
+        except (video_embeds.EmbedError, ValueError) as exc:
+            raise WatchError(str(exc)) from exc
+    labels = [source.label] if source.label else []
+    if source.kind == "file":
+        stream.kind, stream.url, stream.referer = "mp4", source.url, source.page
+        stream.quality, stream.qualities = source.label, labels
+        stream.asked = time.time()
+    elif source.kind == "hls":
+        plan = _usable(source.plan) if source.plan else _plan(stream, [(source.label, source.url)], source.page)
+        _take_plan(stream, plan, source.page, source.label, labels)
+    else:
+        raise WatchError("этот плеер отдаёт DASH. Эту серию можно скачать для просмотра")
 
 
 def _take_plan(stream: Stream, plan, referer: str, quality: str, qualities: list) -> None:
     """The stream's list (rewritten to the program's addresses) and its parts, of a plan that opens; (v5.44.138) its
     sound, when it is a stream of its own — its list and parts too, under a master list of the program's."""
-    media = plan.media
-    text = _text(stream.session, media.url, referer)
+    media, text = _watch_snapshot(stream.session, plan.media.url, referer)
     lines = rewrite(text, media)
     sound = plan.audio
     if sound is not None:
-        ext = _sound_ext(sound.media)
-        stream.audio_lines = rewrite(_text(stream.session, sound.media.url, referer), sound.media, prefix="a", ext=ext)
-        stream.audio_pieces = [(s.url, s.start, s.length) for s in sound.media.segments]
-        stream.audio_init = (sound.media.init.url, sound.media.init.start, sound.media.init.length) \
-            if sound.media.init is not None else None
+        audio, audio_text = _watch_snapshot(stream.session, sound.media.url, referer)
+        ext = _sound_ext(audio)
+        stream.audio_lines = rewrite(audio_text, audio, prefix="a", ext=ext)
+        stream.audio_pieces = [(s.url, s.start, s.length) for s in audio.segments]
+        stream.audio_init = (audio.init.url, audio.init.start, audio.init.length) if audio.init is not None else None
         stream.audio_ext = ext
         stream.video_lines = lines
         stream.lines = master(plan)
@@ -869,10 +925,16 @@ def _take_plan(stream: Stream, plan, referer: str, quality: str, qualities: list
 def _usable(plan):
     """A stream's plan the program can play, else :class:`WatchError` why not (encrypted…); (v5.44.138) its sound a
     stream of its own — played with it (:func:`master`), unless that one cannot be."""
-    if plan.blocked:
-        raise WatchError(plan.blocked)
-    if plan.audio is not None and plan.audio.blocked:
-        raise WatchError(f"звук потока: {plan.audio.blocked}")
+    for track in (plan, plan.audio):
+        if track is None:
+            continue
+        if track.blocked:
+            raise WatchError(("звук потока: " if track is plan.audio else "") + track.blocked)
+        media = track.media
+        if not media.ended:
+            raise WatchError("прямой эфир можно записать в «Скачать»")
+        if (media.init and media.init.key_url) or any(piece.key_url for piece in media.segments):
+            raise WatchError("поток AES-128 можно скачать для просмотра")
     return plan
 
 
@@ -904,16 +966,36 @@ def _resolve_page(stream: Stream) -> None:
     """(v5.44.109) A page title's episode now, as «Скачать» takes it: the page's address of its file — the player's
     ranges passed on (:func:`file_part`), the file's next quality when it is asked again (refused); an open stream —
     its list and parts; another site's player in the page's frame — its video asked of it now (``Found.resolve``)."""
-    from core import video_download as D
+    from core.video_embed_http import safe_public_session
     from core.video_meta_import import _session as session_of
     found = stream.resolver
     remote = found.files[stream.file]
-    stream.session = session_of(remote.url or found.page.url)       # the site's cookies (``Сайты и ключи``), as «Скачать»
+    resolver = found.resolve
+    if hasattr(resolver, "for_playback"):
+        remote, resolver = resolver.for_playback(remote)
+    origin = getattr(found.page, "media_origin", "") or found.page.url
+    stream.session = session_of(origin)
     plan = None
-    if found.resolve is not None:                # other sites' players: their signed addresses, asked right now
-        plan = found.resolve(remote, session=stream.session, quality="", say=lambda _text: None, stop=lambda: False)
+    if resolver is not None:                # other sites' players: their signed addresses, asked right now
+        plan = resolver(remote, session=stream.session, quality="", say=lambda _text: None, stop=lambda: False)
+    if hasattr(resolver, "media_session"):
+        lookup = stream.session
+        stream.session = resolver.media_session(remote, lookup)
+        if stream.session is not lookup and getattr(stream.session, "session", None) is not lookup:
+            # The direct connection owns independent clients. The stream owns it until refresh or eviction.
+            _close_session(lookup)
+    elif origin:
+        stream.session = safe_public_session(stream.session, origin=origin)
+    if resolver is not None:
+        from core.video_extractor import for_playback
+        try:
+            plan, playback_url = for_playback(plan, remote.url)
+        except ValueError as exc:
+            raise WatchError(str(exc)) from exc
+    else:
+        playback_url = remote.url
     referer = remote.page or found.page.url
-    every = [(str(remote.quality or ""), remote.url)] + [(str(q), str(u)) for q, u in remote.alts or [] if u]
+    every = [(str(remote.quality or ""), playback_url)] + [(str(q), str(u)) for q, u in remote.alts or [] if u]
     taken = min(stream.asks, len(every) - 1)
     stream.asks += 1
     if remote.stream == "hls":
@@ -933,7 +1015,7 @@ def _resolve_page(stream: Stream) -> None:
     stream.length = float(remote.length or 0)
     stream.asked = time.time()
     if not stream.url:
-        raise D.DownloadError("у серии нет адреса файла")
+        raise WatchError("у серии нет адреса файла")
 
 
 def _plan(stream: Stream, chosen: list, referer: str):
@@ -951,21 +1033,15 @@ def _plan(stream: Stream, chosen: list, referer: str):
     return _usable(plan)
 
 
-def _text(session, url: str, referer: str) -> str:
-    import requests
-    from core.redaction import sanitize_text
-    try:
-        with session.get(url, timeout=TIMEOUT, stream=True, headers={"Referer": referer, "Accept": "*/*"}) as answer:
-            if answer.status_code >= 400:
-                raise WatchError(f"сайт ответил {answer.status_code} на список частей потока")
-            body = bytearray()
-            for chunk in answer.iter_content(64 * 1024):
-                body += chunk
-                if len(body) > PLAYLIST_MAX:
-                    raise WatchError("список частей потока слишком большой")
-    except requests.RequestException as exc:
-        raise WatchError(f"список частей потока не получен: {sanitize_text(str(exc))[:200]}") from exc
-    return bytes(body).decode("utf-8", "replace")
+def _watch_snapshot(session, url: str, referer: str):
+    """Validate the same bytes that will be relayed. The site can change the playlist since discovery."""
+    from core import video_hls as H
+    text, base = H.playlist_text(session, url, referer)
+    if H.is_master(text):
+        raise WatchError("вместо списка частей потока сайт прислал список качеств")
+    media = H.parse_media(text, base)
+    _usable(H._check(H.Plan(media=media)))
+    return media, text
 
 
 def rewrite(text: str, media, *, prefix: str = "", ext: str = "") -> list:
@@ -995,12 +1071,15 @@ def rewrite(text: str, media, *, prefix: str = "", ext: str = "") -> list:
 
 def _keep(stream: Stream) -> None:
     now = time.time()
+    expired = []
     with _STREAMS_LOCK:
         for token in [t for t, s in _STREAMS.items() if now - s.used > STREAM_IDLE]:
-            _STREAMS.pop(token, None)
+            expired.append(_STREAMS.pop(token))
         _STREAMS[stream.token] = stream
         while len(_STREAMS) > STREAMS_KEPT:
-            _STREAMS.popitem(last=False)
+            expired.append(_STREAMS.popitem(last=False)[1])
+    for old in expired:
+        _close_session(old.session)
 
 
 def known(token: str) -> bool:
@@ -1093,6 +1172,7 @@ def _get(stream: Stream, url: str, start: int, length: int) -> tuple:
     """(status, bytes or None, why not) of one part."""
     import requests
     from core.redaction import sanitize_text
+    from core.video_hls import StreamError
     headers = {"Referer": stream.referer, "Accept": "*/*", "Accept-Encoding": "identity"}
     if start is not None and start >= 0 and length:
         headers["Range"] = f"bytes={start}-{start + length - 1}"
@@ -1113,7 +1193,7 @@ def _get(stream: Stream, url: str, start: int, length: int) -> tuple:
             if not body:
                 return 0, None, "часть пришла пустой"
             return answer.status_code, bytes(body), ""
-    except (requests.RequestException, ValueError) as exc:
+    except (requests.RequestException, ValueError, StreamError) as exc:
         return 0, None, sanitize_text(str(exc))[:160]
 
 
@@ -1139,6 +1219,7 @@ def file_part(token: str, wanted: str = "") -> tuple:
     on."""
     import requests
     from core.redaction import sanitize_text
+    from core.video_hls import StreamError
     stream = stream_of(token)
     if stream.kind != "mp4":
         raise Gone("Это не файл")
@@ -1152,7 +1233,7 @@ def file_part(token: str, wanted: str = "") -> tuple:
             headers["Range"] = wanted
         try:
             answer = stream.session.get(url, timeout=TIMEOUT, stream=True, headers=headers)
-        except requests.RequestException as exc:
+        except (requests.RequestException, StreamError) as exc:
             raise WatchError(f"Файл серии не открылся: {sanitize_text(str(exc))[:200]}") from exc
         if answer.status_code in (401, 403, 404, 410) and attempt == 1 and _ask_again(stream, seen):
             answer.close()

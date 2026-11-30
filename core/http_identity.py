@@ -52,6 +52,9 @@ class IdentitySession(requests.Session):
         if "Authorization" in prepared_request.headers and self.should_strip_auth(
                 response.request.url, prepared_request.url):
             prepared_request.headers.pop("Authorization", None)
+        origin_family = site_agent.family(response.request.url)
+        if origin_family and origin_family != site_agent.family(prepared_request.url):
+            prepared_request.headers["User-Agent"] = site_agent.PRODUCT
         # Redirect cookies have already been merged by requests at this point.
         self._scoped_cookies(prepared_request)
         self._api_cookies(prepared_request)

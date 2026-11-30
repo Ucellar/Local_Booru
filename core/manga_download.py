@@ -514,8 +514,12 @@ def folder_for(root: Path, gallery: Gallery) -> tuple[Path, bool]:
     return root / (f"nhentai-{gallery.id} - {title}" if title else f"nhentai-{gallery.id}"), True
 
 
+def _page_extensions() -> tuple:
+    return tuple(dict.fromkeys([*KINDS.values(), ".jpeg", ".avif"]))
+
+
 def _have(folder: Path, n: int, width: int) -> Path | None:
-    for ext in dict.fromkeys(list(KINDS.values()) + [".jpeg", ".avif"]):
+    for ext in _page_extensions():
         path = folder / f"{n:0{width}d}{ext}"
         try:
             if path.stat().st_size > 0:
@@ -529,8 +533,28 @@ def pages_there(folder: Path, pages: int) -> int:
     """(v5.44.116) How many of a gallery's ``pages`` its folder has as :func:`download` counts them (a page there is
     never asked again — «Скачать» of a whole gallery downloads nothing, the card says «✓ В папке»; of one cut short —
     the rest: «Докачать N»)."""
+    folder = Path(folder)
+    pages = max(0, int(pages))
     width = max(3, len(str(pages)))
-    return sum(1 for n in range(1, max(0, int(pages)) + 1) if _have(Path(folder), n, width) is not None)
+    extensions = set(_page_extensions())
+    found = set()
+    try:
+        for path in folder.iterdir():
+            ext = path.suffix.lower()
+            stem = path.stem
+            if ext not in extensions or len(stem) != width or not (stem.isascii() and stem.isdecimal()):
+                continue
+            number = int(stem)
+            if number in found or not 1 <= number <= pages:
+                continue
+            try:
+                if path.with_suffix(ext).stat().st_size > 0:
+                    found.add(number)
+            except OSError:
+                continue
+    except OSError:
+        return sum(1 for n in range(1, pages + 1) if _have(folder, n, width) is not None)
+    return len(found)
 
 
 def _write(path: Path, data: bytes) -> None:

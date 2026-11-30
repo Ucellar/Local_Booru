@@ -208,7 +208,8 @@ def queued(url: str, where: str) -> dict | None:
 
 def waiting() -> bool:
     """Someone's downloads wait in the queue (the nightly round waits for them)."""
-    return legacy_busy() or any(item["lane"] == "next" for item, _ in download_scheduler.waiting("manhwa"))
+    # (v5.44.216) the first of «Загрузки» too, not only the ones after it: the round held it back and never gave way
+    return legacy_busy() or download_scheduler.pending("manhwa")
 
 
 def legacy_busy() -> bool:

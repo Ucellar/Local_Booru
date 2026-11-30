@@ -31,11 +31,13 @@ import re
 import threading
 import time
 import zipfile
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urljoin, urlparse
 
-from core import video_library, video_meta
+from core import video_direct, video_library, video_meta
+from core.file_safety import replace_retrying
 
 _LOG = logging.getLogger("local_booru.video")
 
@@ -67,6 +69,9 @@ class SavedPage:
     url: str = ""                                  # the page's address, when known
     files: dict = field(default_factory=dict)      # a saved copy's files: key (see ``_key``) -> bytes
     origin: str = ""                               # "сайт", "окно программы", "файл …"
+    media_origin: str = ""                         # user-selected video origin, retained across redirects in memory
+    public_media_only: bool = False                # uploaded HTML cannot designate a trusted site for media requests
+    direct_reason: str = ""                        # the selected source explicitly refused the proxied connection
 
     def local(self, link: str) -> bytes | None:
         """A picture of the saved copy by the address the page has for it."""
@@ -207,17 +212,28 @@ def guard_of(status: int, html: str) -> str:
 
 def check_url(url: str) -> str:
     url = str(url or "").strip()
-    if not url.startswith(("http://", "https://")) or not urlparse(url).hostname:
+    try:
+        host = urlparse(url).hostname
+    except ValueError as exc:
+        raise MetaImportError("Некорректный адрес страницы") from exc
+    if not url.startswith(("http://", "https://")) or not host:
         raise MetaImportError("Нужна ссылка на страницу тайтла, начиная с https://")
     return url
 
 
-def _session(url: str):
+def _browser_session():
     import requests
+    from core.booru_route import install_live
     session = requests.Session()
+    install_live(session)
     session.headers.update({"User-Agent": BROWSER_UA, "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
                             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,"
                                       "image/webp,*/*;q=0.8"})
+    return session
+
+
+def _session(url: str):
+    session = _browser_session()
     host = (urlparse(url).hostname or "").removeprefix("www.")
     try:
         from core.tagger.cookies_io import load_cookie_bundle_for_host, load_txt_cookiejar_for_host
@@ -237,22 +253,47 @@ def _session(url: str):
     return session
 
 
-def _get(session, url: str, limit: int, *, referer: str = "") -> tuple[int, bytes, str, str]:
+@contextmanager
+def media_session(address: str, origin: str = "", *, public_only: bool = False):
+    """Own the HTTP clients for one operation. Only the chosen origin may use its saved session."""
+    from core.video_embed_http import close_public_session, safe_public_session
+    with (_browser_session() if public_only else _session(origin or address)) as session:
+        try:
+            if origin or public_only:
+                yield safe_public_session(session, origin=origin or address, public_only=public_only)
+            else:
+                yield session
+        finally:
+            close_public_session(session)
+
+
+def _get(session, url: str, limit: int, *, referer: str = "", accept_media: bool = False
+         ) -> tuple[int, bytes, str, str] | video_direct.MediaLink:
     """(status, body, final address, content type) — at most ``limit`` bytes.  (v5.44.162) A site whose name the
     computer does not find — asked once more by the address a public resolver gives (``core/name_lookup``)."""
     import requests
     from core import name_lookup
+    from core.video_hls import StreamError, response_chunks
     headers = {"Referer": referer} if referer else {}
     name_lookup.expect(url)
     for again in (True, False):
         try:
             with session.get(url, timeout=TIMEOUT, stream=True, headers=headers, allow_redirects=True) as answer:
+                if accept_media:
+                    chunks = response_chunks(session, answer, 64 * 1024)
+                    media = video_direct.from_response(answer, url)
+                    if media is not None:
+                        return media
+                else:
+                    chunks = answer.iter_content(64 * 1024)
                 body = bytearray()
-                for chunk in answer.iter_content(64 * 1024):
+                for chunk in chunks:
                     body += chunk
                     if len(body) > limit:
                         raise MetaImportError(f"Ответ больше {limit // (1024 * 1024)} МБ")
                 return answer.status_code, bytes(body), answer.url, str(answer.headers.get("Content-Type") or "")
+        except StreamError as exc:
+            raise MetaImportError(str(exc)) from exc
         except requests.RequestException as exc:
             if again and isinstance(exc, requests.ConnectionError) and name_lookup.retry_for(exc, url):
                 continue
@@ -263,23 +304,42 @@ def _get(session, url: str, limit: int, *, referer: str = "") -> tuple[int, byte
     raise MetaImportError("Сайт не ответил")          # (not reached: the second pass returns or raises)
 
 
-def page_from_url(url: str, *, progress=None, window_fetch=None) -> SavedPage:
+def page_from_url(url: str, *, progress=None, window_fetch=None, accept_media: bool = False, media_origin: str = "",
+                  public_media_only: bool = False, stop=None
+                  ) -> SavedPage | video_direct.MediaLink:
     """The page by its address; a check for robots — through the program window's browser (``window_fetch(url)``
     → (html, final url) or raises :class:`MetaImportError`), else :class:`Blocked`."""
     url = check_url(url)
     say = progress or (lambda _text: None)
-    session = _session(url)
-    status, body, final, ctype = _get(session, url, MAX_PAGE)
+    if accept_media and not media_origin:
+        parsed = urlparse(url)
+        media_origin = f"{parsed.scheme}://{parsed.netloc}/"
+    from core.video_embed_http import RegionAttempt, region_of
+    with media_session(url, media_origin, public_only=public_media_only) as session, closing(RegionAttempt()) as route:
+        try:
+            result = route.run(lambda client: _get(client, url, MAX_PAGE, accept_media=accept_media),
+                               session, url, say, stop)
+        except MetaImportError as exc:
+            if route.original or region_of(exc):
+                raise MetaImportError(route.detail(exc, region_of(exc))) from exc
+            raise
+    if isinstance(result, video_direct.MediaLink):
+        result.direct_reason = route.original
+        return result
+    status, body, final, ctype = result
     charset = re.search(r"charset=([\w-]+)", ctype, re.I)
     html = decode_html(body, charset.group(1) if charset else "")
     guard = guard_of(status, html)
+    if route.original and (status >= 400 or guard):
+        raise MetaImportError(route.detail(f"сайт ответил HTTP {status}" if status >= 400 else guard))
     if not guard and status >= 400:
         raise MetaImportError(f"Сайт ответил {status}: такой страницы нет или она закрыта")
     if not guard:
         say(f"Страница получена: {len(body) // 1024} КБ")
-        return SavedPage(html=html, url=final, origin="сайт")
+        return SavedPage(html=html, url=final, origin="сайт", media_origin=media_origin,
+                         public_media_only=public_media_only, direct_reason=route.original)
     say(f"Сайт проверяет, что заходит не робот ({guard})")
-    if window_fetch is None:
+    if window_fetch is None or public_media_only:
         raise Blocked(f"Сайт проверяет, что заходит не робот ({guard}). Откройте страницу в браузере, сохраните её "
                       "(Ctrl+S — «Веб-страница, один файл» или полностью) и загрузите файл здесь")
     say("Открываю страницу браузером окна программы…")
@@ -289,7 +349,7 @@ def page_from_url(url: str, *, progress=None, window_fetch=None) -> SavedPage:
         raise Blocked(f"Проверка сайта на роботов ({guard}) не пропустила и браузер окна программы. Откройте "
                       "страницу в своём браузере, сохраните её (Ctrl+S) и загрузите файл здесь")
     say(f"Страница получена браузером окна программы: {len(html) // 1024} КБ")
-    return SavedPage(html=html, url=final or url, origin="окно программы")
+    return SavedPage(html=html, url=final or url, origin="окно программы", media_origin=media_origin)
 
 
 # ── writing it ─────────────────────────────────────────────────────────────────────
@@ -343,6 +403,7 @@ def poster_rank(width: int, height: int) -> tuple[int, int]:
 
 def _choose_poster(page: SavedPage, candidates: list[str], say, stop_check) -> tuple[bytes, str, str] | None:
     """(bytes, extension, where from) of the best picture among the candidates (``poster_rank``)."""
+    from core.video_download import failure_text, restorable_address
     found = []
     for link in candidates:
         data = page.local(link)
@@ -353,29 +414,33 @@ def _choose_poster(page: SavedPage, candidates: list[str], say, stop_check) -> t
     if any(f[0][0] and f[1] >= GOOD_POSTER for f in found):
         best = max(found, key=lambda f: f[0])
         return best[2], best[3], best[4]
-    session = None
     left_behind = ""
-    for link in candidates[:SITE_POSTERS]:
-        if stop_check():
-            break
-        folder = _saved_folder(link)
-        if folder:                         # the folder a browser saves the page's pictures to: not on the site
-            left_behind = left_behind or folder
-            continue
-        address = video_meta.poster_address(link, page.url)
-        if not address:
-            continue
-        try:
-            session = session or _session(address)
-            status, data, _final, _ctype = _get(session, address, MAX_IMAGE, referer=page.url)
-        except MetaImportError as exc:
-            say(f"Картинка {address} не скачалась: {exc}")
-            continue
-        shape = _picture(data) if status < 400 else None
-        if shape:
-            found.append((poster_rank(shape[0], shape[1]), shape[1], data, shape[2], address))
-        else:
-            say(f"Картинка {address}: не картинка (ответ {status})")
+    with ExitStack() as stack:
+        session = None
+        for link in candidates[:SITE_POSTERS]:
+            if stop_check():
+                break
+            folder = _saved_folder(link)
+            if folder:                     # the folder a browser saves the page's pictures to: not on the site
+                left_behind = left_behind or folder
+                continue
+            address = video_meta.poster_address(link, page.url)
+            if not address:
+                continue
+            where = address if restorable_address(address) else "с сайта"
+            try:
+                if session is None:
+                    session = stack.enter_context(media_session(address, page.media_origin,
+                                                                public_only=page.public_media_only))
+                status, data, _final, _ctype = _get(session, address, MAX_IMAGE, referer=page.url)
+            except MetaImportError as exc:
+                say(f"Картинка {where} не скачалась: {failure_text(exc)}")
+                continue
+            shape = _picture(data) if status < 400 else None
+            if shape:
+                found.append((poster_rank(shape[0], shape[1]), shape[1], data, shape[2], where))
+            else:
+                say(f"Картинка {where}: не картинка (ответ {status})")
     if not found and left_behind:
         say(f"Обложка — в папке «{left_behind}» рядом с сохранённой страницей, а в загрузке её нет: загрузите "
             "страницу по ссылке или архивом .zip вместе с этой папкой")
@@ -396,24 +461,34 @@ def poster_of(page: SavedPage, *, say=None, stop_check=None) -> tuple[bytes, str
 
 
 def _ours(poster: Path, info: dict) -> bool:
-    """The poster is the one an import wrote (its name, and its bytes when they were noted): another one, even under
-    the same name, is the person's own."""
+    """Confirm an imported poster by its recorded name and digest."""
     if poster.name != str(info.get("poster_file") or ""):
         return False
     noted = str(info.get("poster_md5") or "")
     if not noted:
-        return True
+        return False
     try:
-        return hashlib.md5(poster.read_bytes()).hexdigest() == noted
+        return poster.stat().st_size <= MAX_IMAGE and hashlib.md5(poster.read_bytes()).hexdigest() == noted
     except OSError:
         return False
+
+
+def preferred_poster(candidates: list[Path], info: dict) -> str:
+    """A hand-placed cover takes priority over the poster an import found."""
+    first = video_library._find_poster(candidates)
+    if first and Path(first).name == info.get("poster_file"):
+        rest = [candidate for candidate in candidates if str(candidate) != first]
+        manual = video_library._find_poster(rest)
+        if manual and _ours(Path(first), info):
+            return manual
+    return first
 
 
 def _write(path: Path, data: bytes) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         tmp.write_bytes(data)
-        os.replace(tmp, path)
+        replace_retrying(tmp, path)
     except OSError:
         tmp.unlink(missing_ok=True)
         raise
@@ -481,12 +556,20 @@ def set_rating(series: video_library.Series, value: int) -> int:
 
 
 def import_into(series: video_library.Series, page: SavedPage, *, progress=None, stop_check=None,
-                replace_poster: bool = False, chosen_poster: tuple | None = None) -> dict:
+                replace_poster: bool = False, chosen_poster: tuple | None = None, fetch_poster: bool = True,
+                title: str = "") -> dict:
     """Read the page and write the series' ``info.json`` and poster.  {"ok", "title", "poster", "fields"}.
-    ``chosen_poster`` — (bytes, extension, where from) chosen already (``poster_of``): not asked of the site again."""
+    ``chosen_poster`` — (bytes, extension, where from) chosen already (``poster_of``): not asked of the site again;
+    ``title`` — the series' name in place of the page's (a set of a site's list: the page is one of its videos')."""
     say = progress or (lambda _text: None)
     stop = stop_check or (lambda: False)
     meta = video_meta.parse_page(page.html, page.url)
+    if title:
+        meta["title"] = title
+    if page.media_origin or page.public_media_only:
+        from core.video_download import restorable_address
+        if not restorable_address(meta.get("source_url") or ""):
+            meta.pop("source_url", None)
     candidates = meta.pop("poster_urls", [])
     if not meta.get("title") and not meta.get("description"):
         raise MetaImportError("На странице нет ни названия, ни описания — это точно страница тайтла?")
@@ -501,7 +584,7 @@ def import_into(series: video_library.Series, page: SavedPage, *, progress=None,
     poster_note = ""
     current_poster = Path(series.poster) if series.poster else None
     ours = current_poster is not None and _ours(current_poster, old)
-    if candidates and (current_poster is None or ours or replace_poster):
+    if (chosen_poster is not None or (candidates and fetch_poster)) and (current_poster is None or ours or replace_poster):
         chosen = chosen_poster if chosen_poster is not None else _choose_poster(page, candidates, say, stop)
         if chosen is not None:
             data, ext, where = chosen

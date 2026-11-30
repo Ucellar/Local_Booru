@@ -76,10 +76,13 @@ def _iter_obj_graph(obj: Any, seen: set[int], depth: int = 0):
     yield obj
     # Qt object tree when available.
     try:
-        for ch in list(obj.children() or []):
-            yield from _iter_obj_graph(ch, seen, depth + 1)
+        children = getattr(obj, "children", None)
+        qt_children = list(children() or []) if callable(children) else []
     except Exception:
         let_pass("core.shutdown._iter_obj_graph")
+        qt_children = []
+    for ch in qt_children:
+        yield from _iter_obj_graph(ch, seen, depth + 1)
     # Python attributes of pages/main window.  Keep this deliberately shallow.
     try:
         vals = list(getattr(obj, "__dict__", {}).values())

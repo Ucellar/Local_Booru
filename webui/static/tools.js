@@ -927,9 +927,9 @@
     let services = new Set();          // the reverse-search services of the run (their «нет» is not a site's)
 
     const button = (name) => section.querySelector(`[data-action="${name}"]`);
-    const running = (status) => ["starting", "running", "paused", "stopping"].includes(status);
+    const running = (status) => ["waiting", "starting", "running", "paused", "stopping"].includes(status);
     const STATUS = {
-      starting: "Запускается", running: "Идёт", paused: "Пауза", stopping: "Останавливается",
+      waiting: "В очереди", starting: "Запускается", running: "Идёт", paused: "Пауза", stopping: "Останавливается",
       done: "Закончен", failed: "Остановлен ошибкой", idle: "Не запущен", busy: "Занят",
     };
     const OUTCOME = {
@@ -1427,7 +1427,8 @@
     }
 
     function timeWords(state, status, live) {
-      if (status === "busy") return "запущен из другого места" + (state.owner ? " (" + state.owner + ")" : "");
+      if (status === "busy") return state.busy_text || "Парсер занят";
+      if (status === "waiting") return "Парсер начнёт работу, когда программа закончит переносить дубли страниц манги в корзину.";
       if (live) return minutes(state.elapsed || 0) + (state.folder ? ` · папка «${state.folder}»` : "");
       const run = state.id ? state : state.last;               // the run in memory, else the note of the last one
       if (!run || !run.finished) return "";
@@ -1512,9 +1513,11 @@
       timeLine.textContent = timeWords(state, status, live);
       const start = button("parser-start"), pause = button("parser-pause"), stop = button("parser-stop");
       start.hidden = live;
-      start.disabled = live || status === "busy";
+      start.disabled = live || (status === "busy" && !state.can_queue);
+      start.textContent = state.can_queue ? "Начать после уборки" : "Запустить";
       pause.hidden = stop.hidden = !live;
-      pause.disabled = stop.disabled = !(status === "running" || status === "paused");
+      pause.disabled = !(status === "running" || status === "paused");
+      stop.disabled = pause.disabled && status !== "waiting";
       pause.textContent = status === "paused" ? "Продолжить" : "Пауза";
       pause.dataset.paused = status === "paused" ? "1" : "";
       section.querySelectorAll("[data-px-when]").forEach((el) => { el.hidden = (el.dataset.pxWhen === "run") !== live; });
@@ -1628,7 +1631,8 @@
       const what = viewer.querySelector(".pv-what");
       chips.textContent = "";
       if (!now) {
-        what.textContent = "Готово — ответ в «Только что».";
+        const done = recent.some((entry) => String(entry.id) === String(item.id));
+        what.textContent = done ? "Готово — ответ в «Только что»." : "Файл больше не среди показанных.";
         return;
       }
       const said = saidOf(now);
@@ -1687,9 +1691,9 @@
         const recheck = section.querySelector('input[name="recheck"]');
         const only = section.querySelector('input[name="recheck_only"]');
         try {
-          await postJson("/api/parser/start", { recheck_new_sites: !!(recheck && recheck.checked),
+          const result = await postJson("/api/parser/start", { recheck_new_sites: !!(recheck && recheck.checked),
             recheck_nomatch_only: !!(only && only.checked) });
-          say(el, "Запущено");
+          say(el, result.waiting ? "Запуск в очереди" : "Запущено");
           after = 0;
           wasRunning = true;
           openTab("now");                    // the files in work: what the run is doing

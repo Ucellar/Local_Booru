@@ -10,12 +10,12 @@ import warnings
 import subprocess
 import shutil
 from core.quiet import passed as let_pass
+from core.video_probe import VIDEO_EXTS as VIDEO_SUFFIXES
 
 _LOG = logging.getLogger("local_booru.thumbs")
 
 SAFE_MAX_IMAGE_PIXELS = 300_000_000
 THUMB_CACHE_VERSION = "v2_q94_hires"
-VIDEO_SUFFIXES = {".mp4", ".webm", ".mkv", ".mov", ".avi"}
 # (v5.44.37) the preview of a single video (a card: the gallery, «Длинные видео», the post page) is the frame Danbooru
 # makes its previews of — the one whose colours are closest to the average of the first 300 frames
 # (core/tagger/site_frames.py; the owner: «превью видео (одиночных а не сериалов) надо сделать таким … «средним»»),

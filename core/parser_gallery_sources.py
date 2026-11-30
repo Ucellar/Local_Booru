@@ -16,7 +16,7 @@ _KEPT = 40
 
 
 def _page_marks(asker, url: str, hints: list, deadline: float, count: int, *, evidence: bool = False,
-                full: bool = False) -> tuple:
+                full: bool = False, checkpoint: dict | None = None) -> tuple:
     """Hinted pages and neighbours before the first ``count`` pages, with bounded resumable hashes.
 
     The boolean means this selection is complete, not that a gallery longer than ``count`` was scanned.
@@ -48,21 +48,43 @@ def _page_marks(asker, url: str, hints: list, deadline: float, count: int, *, ev
                  for n in (hint, hint - 1, hint + 1, hint + 2) if 1 <= n <= len(pictures)]
     selected = list(dict.fromkeys([*suggested[:12], *range(1, (len(pictures) if full or photo else
                                                              min(count, len(pictures))) + 1)]))
+    marks = kept["marks"]
+    if checkpoint is not None:
+        saved = checkpoint.get(url) or {}
+        if saved.get("count") == len(pictures):
+            for number in selected:
+                mark = (saved.get("marks") or {}).get(str(number))
+                if isinstance(mark, str):
+                    marks.setdefault(number, mark)
     asked = 0
-    for number in selected:
-        if number in kept["marks"]:
-            continue
-        if asker.stopped() or time.monotonic() >= deadline or (full or photo) and asked >= count:
-            break
-        data, _ctype = S.fetch_picture(asker.net(), pictures[number - 1], what=source.label,
-                                     headers={"Referer": source.referer(title), "Accept": "image/*"})
-        mark = PM._phash(data)
-        if not mark:
-            raise S.Silent("E-Hentai прислал нечитаемую картинку страницы")
-        kept["marks"][number] = mark if not LP.flat(mark) else ""
-        asked += 1
-    rows = [(title.title, number, kept["marks"][number]) for number in selected if kept["marks"].get(number)]
-    return rows, all(number in kept["marks"] for number in selected)
+    problem = None
+    try:
+        for number in selected:
+            if number in marks:
+                continue
+            # The gallery listing can consume the entire time slice on its own. Allow
+            # one page after listing, so every retry can advance the comparison.
+            if asker.stopped() or (asked and time.monotonic() >= deadline) or (full or photo) and asked >= count:
+                break
+            asked += 1
+            try:
+                data, _ctype = S.fetch_picture(asker.net(), pictures[number - 1], what=source.label,
+                                              headers={"Referer": source.referer(title), "Accept": "image/*"})
+            except S.SourceError as exc:
+                problem = problem or exc
+                continue
+            mark = PM._phash(data)
+            if mark:
+                marks[number] = mark if not LP.flat(mark) else ""
+            elif problem is None:
+                problem = S.Silent("E-Hentai прислал нечитаемую картинку страницы")
+    finally:
+        if checkpoint is not None:
+            checkpoint[url] = {"count": len(pictures), "marks": {str(n): marks[n] for n in selected if n in marks}}
+    if problem is not None and not any(number in marks for number in selected):
+        raise problem
+    rows = [(title.title, number, marks[number]) for number in selected if marks.get(number)]
+    return rows, all(number in marks for number in selected)
 
 
 def public_link(url: str) -> str:
@@ -166,7 +188,7 @@ def _candidates(asker, hits: list, *, search: bool, searched=None, late=None):
 
 
 def by_hits(asker, work, listed: list, hits: list, *, search: bool = False, searched=None,
-            seen=None, late=None, said: str = "") -> tuple:
+            seen=None, late=None, said: str = "", progress: dict | None = None) -> tuple:
     """Folder match: (Verdict or None, found names, names). ``search=False`` checks source links only."""
     from core import manhwa_sources as S, parser_manga as PM, parser_manga_pages as PP, parser_loose_pages as LP
     from core.manhwa_sites.ehentai import is_photo
@@ -177,6 +199,7 @@ def by_hits(asker, work, listed: list, hits: list, *, search: bool = False, sear
         return None, found, names
     started_down = asker.down
     pending = False
+    checkpoint = dict(list((progress or {}).items())[:4]) if not search else None
     deadline = time.monotonic() + 12
     for url, exact, similarity, clue, hashed in _candidates(asker, hits, search=search, searched=searched, late=late):
         if asker.stopped():
@@ -190,6 +213,8 @@ def by_hits(asker, work, listed: list, hits: list, *, search: bool = False, sear
             source, title_ref, _chapters = LP.title_of(asker, url)
             photo = is_photo(title_ref)
             options = {"evidence": True, "full": hashed} if clue and (photo or hashed) else {}
+            if options and checkpoint is not None and (url in checkpoint or len(checkpoint) < 4):
+                options["checkpoint"] = checkpoint
             pages, whole = _page_marks(asker, url, hints, deadline, PP.SITE_FIRST + PP.SITE_MORE, **options)
             limit = PM._limit(asker.settings) if exact and not (photo or hashed) else min(PM._limit(asker.settings), PP.STRICT)
             alike = PP.alike_pages(marks, [mark for _label, _n, mark in pages], limit)
@@ -220,9 +245,13 @@ def by_hits(asker, work, listed: list, hits: list, *, search: bool = False, sear
     if asker.stopped():
         return PM.Verdict(""), found, names
     if not search and (pending or asker.down > started_down):
-        words = "E-Hentai: продолжаю сверку страниц галереи" if pending else "E-Hentai не ответил — проверю позже"
-        return PM.Verdict(PM.WAIT, "site", words, later_at=int(time.time()) + (60 if pending else PM.LATER),
-                          late={"eh_hits": hits[:4], **({"eh_said": said} if said else {})}), found, names
+        advanced = pending and checkpoint != (progress or {})
+        words = ("E-Hentai: продолжаю сверку страниц галереи" if advanced else
+                 "E-Hentai не отдал все страницы — проверю позже" if pending else
+                 "E-Hentai не ответил — проверю позже")
+        return PM.Verdict(PM.WAIT, "site", words, later_at=int(time.time()) + (60 if advanced else PM.LATER),
+                          late={"eh_hits": hits[:4], "eh_progress": checkpoint,
+                                **({"eh_said": said} if said else {})}), found, names
     return None, found, names
 
 

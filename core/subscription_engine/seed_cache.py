@@ -173,6 +173,8 @@ def upsert_seed(
     md5: str = "", post_id: int = 0, status: str = "pending",
 ) -> dict:
     key = seed_key(subscription_id, site, post_id, md5)
+    if media_key := post.get("media_key"):
+        key = f"{key}|media:{media_key}"
     now = _now()
     with _connect() as con:
         old = con.execute("SELECT * FROM subscription_seeds WHERE key=?", (key,)).fetchone()

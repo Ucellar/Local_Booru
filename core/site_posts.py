@@ -267,11 +267,11 @@ def _scan_all(settings: dict) -> tuple[dict, dict]:
                 state == "ok" and pools is None and str(site) in pooled) else state
         marks = ",".join("?" * len(PAGE_METHODS))
         paged: set = set()                          # (image id, site): its tags of the site are the extension's
-        for image_id, host in con.execute(
-                f"SELECT DISTINCT ist.image_id, s.host FROM image_source_tags ist JOIN sources s ON s.id=ist.source_id "
+        for image_id, host, url in con.execute(
+                f"SELECT DISTINCT ist.image_id, s.host, s.url FROM image_source_tags ist JOIN sources s ON s.id=ist.source_id "
                 f"WHERE ist.acquisition IN ({marks})", PAGE_METHODS):
             if str(host or "") in wanted:
-                paged.add((int(image_id), wanted[str(host)]))
+                paged.add((int(image_id), wanted[str(host)], post_id_from_url(str(url))))
         queue: dict = {}
         mend: dict = {}
         names = sorted(wanted)
@@ -288,7 +288,7 @@ def _scan_all(settings: dict) -> tuple[dict, dict]:
                     continue
                 site, image_id, post = wanted[str(host)], int(image_id), int(post)
                 state = known.get((image_id, site, post))
-                again = ((image_id, site) in paged and state != "gone" and (site, post) not in mended)
+                again = ((image_id, site, str(post)) in paged and state != "gone" and (site, post) not in mended)
                 if state is not None and state != "pools" and not again:
                     continue
                 cards = queue.setdefault(site, {}).setdefault(post, [])
@@ -397,6 +397,13 @@ def _mend(con, site, image_id: int, row: dict) -> int:
     from core.database.storage import add_image_source_tag_groups
     url, groups = _site_answer(site, row.get("_raw"))
     if not url or not any(groups.values()):
+        return 0
+    from core.parser.util import post_id_from_url
+    owners = con.execute(
+        "SELECT DISTINCT s.url, ist.acquisition FROM image_source_tags ist JOIN sources s ON s.id=ist.source_id "
+        "WHERE ist.image_id=? AND s.host=?", (image_id, row["site"])).fetchall()
+    if not owners or any(method not in PAGE_METHODS or post_id_from_url(source) != post_id_from_url(url)
+                         for source, method in owners):
         return 0
     add_image_source_tag_groups(con, image_id, [{"url": url, "groups": groups, "method": MEND_METHOD}])
     return 1

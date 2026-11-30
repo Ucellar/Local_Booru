@@ -186,7 +186,8 @@ class ReadManga(S.Source):
             raise S.SourceError(f"на странице главы {self.label} нет картинок")
         out = []
         for server, middle, path, width, height in self._ITEM.findall(page[start:start + 600_000]):
-            if not server and path.startswith("/static/"):
+            if ((not server and path.startswith("/static/"))
+                    or re.search(r"/static/deleted[^/]*\.(?:png|jpe?g|webp)$", urlsplit(server + middle + path).path, re.I)):
                 raise S.Paid(self.GONE)
             link = server + middle + path
             out.append(S.Picture(url=link if link.startswith("http") else urljoin(self.site() + "/", link),

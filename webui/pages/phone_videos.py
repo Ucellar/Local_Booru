@@ -81,7 +81,7 @@ def _label(series: V.Series, episode: V.Episode) -> str:
 
 
 # ── /m/videos ────────────────────────────────────────────────────────────────────────────────────────────────────
-def _card(series: V.Series) -> str:
+def _card(series: V.Series, settings: dict | None = None) -> str:
     counts = VD.series_counts(series)               # (v5.44.121) episodes, not files; the site's too when known
     total, watched = counts["total"], min(counts["watched"], counts["total"])
     badge = (f'<span class="m-badge m-badge-top">★ {series.rating}</span>' if series.rating else "")
@@ -90,7 +90,7 @@ def _card(series: V.Series) -> str:
     bar = (f'<span class="m-bar" aria-hidden="true"><span style="width:{100 * watched / max(1, total):.0f}%">'
            f'</span></span>' if watched else "")
     return (f'<a class="m-card" href="/m/videos/s/{series.id}"><span class="m-cover">'
-            f'<img src="/videos/cover/{series.id}?v={esc(VD._stamp(series))}" alt="" loading="lazy" decoding="async">'
+            f'<img src="/videos/cover/{series.id}?v={esc(VD._stamp(series, settings))}" alt="" loading="lazy" decoding="async">'
             f'{badge}</span>{bar}<span class="m-card-title">{esc(series.title)}</span>'
             f'<span class="m-card-sub">{esc(sub)}</span></a>')
 
@@ -145,7 +145,7 @@ def index(req: Request) -> Response:
     if found:
         parts.append(f'<div class="m-count"><h2 class="m-count-title">{"Найдено" if query else "Сериалы"} '
                      f'<span>{len(found)}</span></h2>{_sort_select(sort, query)}</div>'
-                     f'<div class="m-cards">{"".join(_card(s) for s in found)}</div>')
+                     f'<div class="m-cards">{"".join(_card(s, req.settings) for s in found)}</div>')
     elif query:
         parts.append(f'<div class="m-empty"><h2>Ничего не нашлось</h2><p>По запросу «{esc(query)}» видео нет.</p></div>')
     elif every:
@@ -157,7 +157,8 @@ def index(req: Request) -> Response:
         parts.append('<div class="m-empty"><h2>Видео пока нет</h2><p>Сериалы — папки с сериями в папке видео. '
                      'Скачайте серии по ссылке на тайтл.</p>'
                      '<p><a class="m-button" href="/m/get">Скачать по ссылке</a></p></div>')
-    return _page(query or "Видео", "".join(parts), top=phone.get_link() + phone.mode_switch())
+    return _page(query or "Видео", "".join(parts), top=phone.get_link() + phone.mode_switch(),
+                 scripts=("series",))
 
 
 # ── /m/videos/s/<id> — (v5.44.121) the one page of a series and its player (``video_series``) ─────────────────────

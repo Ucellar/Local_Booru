@@ -29,6 +29,7 @@ from core.browser_pairing import PAIRING_HEADER, authenticate as authenticate_pa
 from core.browser_site_profiles import list_profiles
 from core.domain_credentials import store_domain_credentials, list_domain_credentials, revoke_domain
 from core.quiet import passed as let_pass
+from core.version import VERSION
 
 log = logging.getLogger("local_booru.browser_companion")
 
@@ -928,6 +929,7 @@ class _Handler(BaseHTTPRequestHandler):
             "ok": True,
             "service": "Local Booru Browser Companion",
             "version": 466,
+            "app_version": VERSION,
             "enabled": bool(self.settings.get("browser_companion_api_enabled", True)),
             "pairing_required": bool(self.settings.get("browser_companion_pairing_required", True)),
             "paired_extensions": len([x for x in list_extensions(self.settings) if not int(x.get("revoked_at") or 0)]),
@@ -1114,8 +1116,11 @@ class _Handler(BaseHTTPRequestHandler):
                         user_agent=str(data.get("user_agent") or ""),
                     )
                     self._send_json(200, result)
-                except Exception as exc:
-                    self._send_json(400, {"ok": False, "error": "credential_store_failed", "message": str(exc)[:200]})
+                except ValueError as exc:
+                    error = "no_usable_cookies" if str(exc) == "no_usable_cookies" else "invalid_credentials"
+                    self._send_json(400, {"ok": False, "error": error})
+                except Exception:
+                    self._send_json(500, {"ok": False, "error": "credential_store_failed"})
             return
         if path == "/extension/session/revoke":
             self._send_json(200, {"ok": True, "revoked": revoke_domain(self.settings, str(data.get("domain") or ""))})

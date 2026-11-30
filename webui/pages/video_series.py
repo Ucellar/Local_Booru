@@ -467,6 +467,7 @@ def resume_target(entries: list, item: dict, single: bool = False) -> dict:
 
 def _model(req, ref, series, item, online, title, public, dubs, entries, voice, resume, *, said, error, hidden) -> dict:
     from core import video_watch as W
+    from webui.pages import videos as VD
     info = series.info if series is not None else {}
     site_name = W.site_of(ref.url) if ref.url else ""
     disk_labels = [e["label"] for e in entries if e["disk"] and not e["group"]]
@@ -526,9 +527,8 @@ def _model(req, ref, series, item, online, title, public, dubs, entries, voice, 
         "facts": _facts(info, public), "about": _about(info, public), "about_from": _about_from(info, public),
         "genres": _genres(info, public), "alt": _alt(series, public),
         "chips": genre_chips(_genres(info, public)),     # (v5.44.129) each genre — a search (``chip_href``)
-        "poster": (f"/videos/cover/{series.id}?size=l" if series is not None else
-                   (f"/api/catalog/cover?c={quote(_poster_of(ref, public), safe='')}" if _poster_of(ref, public)
-                    else "")),
+        "poster": (f"/videos/cover/{series.id}?size=l&v={VD._stamp(series, req.settings)}" if series is not None else
+                   _poster_of(ref, public)),
         "hentai": bool(public.get("hentai")) if public else False,
         "qualities": (public or {}).get("qualities") or [], "picks": {k: item.get(k) or "" for k in ("dub", "player",
                                                                                                       "quality")},
@@ -539,11 +539,18 @@ def _model(req, ref, series, item, online, title, public, dubs, entries, voice, 
 
 
 def _poster_of(ref: Ref, public: dict | None) -> str:
-    """(v5.44.123) The poster of a title of a site without a folder (``/api/catalog/cover``'s number): the one the owner
-    chose in the menu of covers (``core/title_covers``), else its site's."""
-    from core import title_covers
+    """Cover URL for a title of a site without a folder."""
+    from core import title_covers, video_download_covers as C
+
     entry = title_covers.chosen([ref.key]) if ref.key else None
-    return (title_covers.catalog_id(entry) if entry is not None else "") or str((public or {}).get("poster") or "")
+    chosen = title_covers.catalog_id(entry) if entry is not None else ""
+    if chosen:
+        return f"/api/catalog/cover?c={quote(chosen, safe='')}"
+    alias = C.yummy_alias(ref.url)
+    if alias:
+        return f"/videos/cover/yummy/{alias}?v=-yummy2-{C.anime_stamp(ref.url)}"
+    poster = str((public or {}).get("poster") or "")
+    return f"/api/catalog/cover?c={quote(poster, safe='')}" if poster else ""
 
 
 def _site_fields(public: dict | None) -> list:
@@ -1043,9 +1050,9 @@ SCREEN = ("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox=
 
 
 def _skip_buttons() -> str:
-    return ('<button type="button" class="nv-skip nv-skip-opening sv-skip" data-skip="opening" hidden>Пропустить '
-            'опенинг</button><button type="button" class="nv-skip nv-skip-ending sv-skip" data-skip="ending" hidden>'
-            'Пропустить эндинг</button>')
+    names = (("intro", "вступление"), ("recap", "краткое содержание"), ("opening", "опенинг"), ("ending", "эндинг"))
+    return "".join(f'<button type="button" class="nv-skip nv-skip-{"ending" if key == "ending" else "opening"} '
+                   f'sv-skip" data-skip="{key}" hidden>Пропустить {name}</button>' for key, name in names)
 
 
 # (v5.44.122) the icons of the one set (webui/icons.py — the rule of v5.44.26), with the bar's own class for its look
@@ -1177,7 +1184,9 @@ def _hero(req: Request, ref: Ref, model: dict, tile: dict, *, phone: bool) -> st
     series = ref.series
     cover = ""
     if series is not None:
-        cover = f'<img src="/videos/cover/{series.id}?size=l&amp;v={esc(VD._stamp(series))}" alt="" decoding="async">'
+        cover = f'<img src="/videos/cover/{series.id}?size=l&amp;v={esc(VD._stamp(series, req.settings))}" alt="" decoding="async">'
+    elif str(model.get("poster") or "").startswith("/videos/cover/yummy/"):
+        cover = f'<img src="{esc(model["poster"])}" alt="" decoding="async" data-sv-poster>'
     elif tile.get("cover"):
         cover = (f'<img src="/api/catalog/cover?c={esc(quote(tile["cover"], safe=""))}" alt="" decoding="async" '
                  f'data-sv-tile>')
@@ -1202,6 +1211,18 @@ def _hero(req: Request, ref: Ref, model: dict, tile: dict, *, phone: bool) -> st
         else:
             side.append(VD._mark_button(series, CM.series_verdict(series)).replace('class="vbutton"', 'class="sv-link"'))
     rating =VD._rating_box(series) if series is not None and not phone else ""
+    listed = ""                     # (v5.44.232) «Мой список»: a title with its site's address — once it is there
+    if source.startswith(("http://", "https://")):
+        from webui.pages import mylist
+        site_said = model["site"]
+        there = series is not None or not (site_said["pending"] or site_said["error"] or site_said["hidden"])
+        if series is not None:
+            from core import content_marks as CM
+            hentai = bool(CM.series_verdict(series).hentai)
+        else:
+            hentai = bool(model["hentai"]) if there else None
+        listed = mylist.box(source, "video", shown=there, name_from="[data-sv-name]", alt_from="[data-sv-alt]",
+                            cover_from="[data-sv-cover] img", hentai=hentai)
     if model["site"]["pending"]:                       # its site is read meanwhile (series.js: it says what comes)
         rating += (f'<p class="sv-wait-line" data-sv-waiting role="status">Читаю тайтл с '
                    f'{esc(model["site"]["name"])}…</p>')
@@ -1231,7 +1252,7 @@ def _hero(req: Request, ref: Ref, model: dict, tile: dict, *, phone: bool) -> st
             f'<p class="sv-facts" data-sv-facts>{esc(model["facts"])}</p>'
             f'<h1 class="sv-name" id="sv-name" data-sv-name>{esc(name)}</h1>'
             f'<p class="sv-alt" data-sv-alt{"" if alt else " hidden"}>{alt}</p>'
-            f'<div class="sv-numbers" data-sv-numbers></div>{rating}'
+            f'<div class="sv-numbers" data-sv-numbers></div>{rating}{listed}'
             f'<div class="sv-actions" data-sv-actions></div>'
             f'<div class="sv-side">{"".join(side)}<span class="action-status" role="status"></span></div>{mark}'
             f'{about}{about_from}{chips}{_fields(series)}{order}</div></section>')
@@ -1319,10 +1340,10 @@ def _tile(ref: Ref, e: dict, current: str, *, phone: bool) -> str:
         sub = "▶ " + (human(e["place"][0]) or "0:00")
     elif e["done"]:
         sub = "досмотрена"
-    elif e["new"]:
-        sub = "новая"
+    elif (e.get("chosen") or {}).get("where") == "site":
+        sub = "онлайн"
     else:
-        sub = "в папке" if e["disk"] else "На сайте ↗" if where == "external" else ""
+        sub = "в папке" if e["disk"] else "На сайте ↗" if where == "external" else "онлайн" if e["site"] else ""
     bar = ""
     if e["place"] and e["place"][1] and not e["done"]:
         part = max(0, min(100, round(100 * e["place"][0] / e["place"][1])))
@@ -1345,7 +1366,7 @@ def _card(ref: Ref, model: dict, current: str, *, phone: bool) -> str:
     if model["single"]:
         return '<section class="sv-list" data-sv-list aria-label="Серии" hidden></section>'
     count = model["counts"]["total"]
-    heading = "Номера в плеерах" if model["site"].get("player_numbers") else "Серии"
+    heading = "Номера в плеерах" if model["site"].get("player_numbers") else "Выберите серию для просмотра"
     shown = model["episodes"]
     if len(shown) > PAGE + PAGE // 5:          # a long series: the hundred of the episode in the player (series.js parts)
         at = next((n for n, e in enumerate(shown) if e["key"] == current), 0)
@@ -1353,7 +1374,7 @@ def _card(ref: Ref, model: dict, current: str, *, phone: bool) -> str:
     tiles = "".join(_tile(ref, e, current, phone=phone) for e in shown)
     return (f'<section class="sv-list" data-sv-list aria-labelledby="sv-eps-h"><div class="sv-eps" data-sv-eps>'
             f'<div class="sv-list-head"><h2 id="sv-eps-h">{heading}'
-            + (f' <span class="sv-count">{count}</span>' if count else "") + '</h2></div>'
+            + (f' <span class="sv-count">({count})</span>' if count else "") + '</h2></div>'
             f'<div class="sv-tiles vepisodes">{tiles}</div></div></section>')
 
 
@@ -1423,12 +1444,13 @@ def render(req: Request, ref: Ref, *, phone: bool = False, tile: dict | None = N
     if phone:
         from webui.pages import phone as P
         return P.page(title, body, active="videos", heading="Видео", back=back, top=P.mode_switch(),
-                      scripts=("vendor/hls.light.min", "series", "covers"), kind="m-series-page",   # (v5.44.123)
+                      scripts=("vendor/hls.light.min", "mylist", "series", "covers"), kind="m-series-page",
                       head='<link rel="stylesheet" href="/static/series.css">'
-                           '<link rel="stylesheet" href="/static/covers.css">')
+                           '<link rel="stylesheet" href="/static/covers.css">'
+                           '<link rel="stylesheet" href="/static/mylist.css">')
     from webui.html import page_frame
-    assets = ("videos", "series") if app else ("videos", "hls", "series")      # hls.js before the page's script
-    assets += ("covers",)                                  # (v5.44.123) the menu of covers: a click on the poster
+    assets = ("videos", "mylist", "series") if app else ("videos", "hls", "mylist", "series")   # hls.js before the
+    assets += ("covers",)                                  # page's script; (v5.44.123) the menu of covers
     show = "series" if ref.series is not None else "feed"
     return Response.html(page_frame(title, body, active="videos", subnav=False, kind="video-series",
                                     tabs=VD.tabs_of(req, show), top_search=VD._search_form("", "all"),

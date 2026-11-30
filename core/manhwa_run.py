@@ -351,13 +351,16 @@ def _attempt(k: int, take, chapter, halt, say, shut: set, cold: dict, whys: dict
         option, site, label = options[n], names[n], labels[n]
         if site in shut:
             continue
+        if S.chapter_access_paused(option.source):
+            whys[label] = S.CHAPTER_ACCESS_PAUSED
+            continue
         if last is not None:
             say(f"{take.label}: с {last_site} не скачалась ({last}) — беру с {label}")
         item(k, **{"from": label if option.helped else "", "state": "going", "got": 0, "pages": 0})
         try:
             name = chapter(option, k, halt)
-        except (S.Paid, S.Closed, S.Withheld) as exc:   # asking again gives nothing (nothing is bought, no captcha
-            #                                             solved, (v5.44.136) no site's protection got around)
+        except (S.Paid, S.Closed, S.Withheld, S.ChapterMissing, S.Refused) as exc:
+            # Wait for another run or use a different site for this chapter.
             if halt():
                 return "halted", None, None
             shut.add(site)

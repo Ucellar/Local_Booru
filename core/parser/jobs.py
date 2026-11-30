@@ -28,11 +28,12 @@ from pathlib import Path
 LOG_KEEP = 5000                 # lines a page can still fetch
 RECENT_KEEP = 48                # answers of files a page shows («Готово недавно»)
 FILES_KEEP = 400                # files of a run whose pictures a page may still ask for (the newest)
-FLIGHT_SHOWN = 24               # files in work a page shows as pictures (the longest in work); the rest — a number
+FLIGHT_SHOWN = 24               # files with the latest activity; other pending files are counted below
 VIDEO_EXTS = {".mp4", ".webm", ".mkv", ".mov", ".avi"}
 COUNT_KEYS = ("tagged", "nomatch", "deferred", "skip", "error")
 LAST_RUN_FILE = "parser_last_run.json"      # (v5.44.160) the end of the last run, in the folder of the run's notes
-_CLAIM_LOCK = threading.Lock()
+_CLAIM_LOCK = threading.Condition()
+MANGA_CLEANUP_OWNER = "уборка карточек манги"
 _OWNER: str = ""                # who runs the parser now ("" — nobody)
 _CURRENT: "ParserJob | None" = None
 _LAST: "ParserJob | None" = None
@@ -60,9 +61,15 @@ MAINTENANCE_OWNER = "обслуживание «{}»"
 
 def busy_text(owner: str) -> str:
     """Why a parser run cannot start now, in words."""
+    if is_manga_cleanup(owner):
+        return "Программа переносит дубли страниц манги в корзину"
     if owner.startswith(MAINTENANCE_OWNER.split("«")[0]):
         return f"Сейчас идёт {owner} (Настройки → Проверка и починка → Обслуживание)"
     return f"Парсер уже работает ({owner})"
+
+
+def is_manga_cleanup(owner: str) -> bool:
+    return owner.startswith(MANGA_CLEANUP_OWNER + " (")
 
 
 def claim(owner: str) -> bool:
@@ -79,7 +86,9 @@ def release(owner: str) -> None:
     global _OWNER
     with _CLAIM_LOCK:
         if _OWNER == owner:
-            _OWNER = ""
+            # Hand the slot directly to the queued run before another background task can claim it.
+            _OWNER = _CURRENT.owner if _CURRENT and _CURRENT.status == "waiting" else ""
+            _CLAIM_LOCK.notify_all()
 
 
 def owner() -> str:
@@ -95,6 +104,18 @@ def current() -> "ParserJob | None":
     """The run in progress, else the last finished one (its result stays on the page)."""
     with _CLAIM_LOCK:
         return _CURRENT or _LAST
+
+
+def run_waiting() -> bool:
+    with _CLAIM_LOCK:
+        return _CURRENT is not None and _CURRENT.status == "waiting"
+
+
+def page_state() -> tuple[ParserJob | None, str]:
+    with _CLAIM_LOCK:
+        if _CURRENT:
+            return _CURRENT, ""
+        return (None, _OWNER) if _OWNER else (_LAST, "")
 
 
 def channel_of(line: str) -> str:
@@ -136,6 +157,9 @@ class ParserJob:
         self._last_number = 0
         self._numbers: dict[str, int] = {}     # path → number
         self._flight: dict[int, float] = {}    # files in work → when taken
+        self._touched: dict[int, int] = {}     # active files → most recent worker or site activity
+        self._parked = 0
+        self._activity_order = 0
         self._answers: dict[int, dict] = {}    # (v5.44.160) a file in work → {a site or service: its last word of it}
         self._recent: deque = deque(maxlen=RECENT_KEEP)
         self._log: deque = deque(maxlen=LOG_KEEP)
@@ -146,22 +170,23 @@ class ParserJob:
 
     # ── control ─────────────────────────────────────────────────────────────
     def start(self) -> "ParserJob":
-        global _CURRENT
-        if not claim(self.owner):
-            raise ParserBusy(owner())
-        from core.parser.runner import ParserRunner
-        try:
-            self._runner = ParserRunner(self.settings, log=self._on_log, progress=self._on_progress,
-                                        current_file=self._on_file, activity=self._on_activity,
-                                        file_result=self._on_result)
-        except BaseException:
-            release(self.owner)
-            raise
+        global _CURRENT, _OWNER
         with _CLAIM_LOCK:
+            if _CURRENT or (_OWNER and not is_manga_cleanup(_OWNER)):
+                raise ParserBusy(_CURRENT.label if _CURRENT else _OWNER)
+            if _OWNER:
+                self.status = "waiting"
+            else:
+                _OWNER = self.owner
             _CURRENT = self
-        self.status = "running"
-        self._thread = threading.Thread(target=self._run, name=f"parser-job-{self.id}", daemon=True)
-        self._thread.start()
+            try:
+                self._thread = threading.Thread(target=self._run, name=f"parser-job-{self.id}", daemon=True)
+                self._thread.start()
+            except BaseException:
+                _CURRENT = None
+                if _OWNER == self.owner:
+                    _OWNER = ""
+                raise
         _hook_exit()
         return self
 
@@ -184,7 +209,12 @@ class ParserJob:
             self._on_log("ПРОДОЛЖЕНИЕ")
 
     def stop(self) -> None:
-        if self._runner is not None and self.status in {"running", "paused", "starting"}:
+        with _CLAIM_LOCK:
+            if self.status in {"waiting", "starting"}:
+                self.status = "stopping"
+                _CLAIM_LOCK.notify_all()
+                return
+        if self._runner is not None and self.status in {"running", "paused"}:
             self._runner.stop()
             self.status = "stopping"
             self._on_log("СТОП: доделываю начатые файлы, новые не беру")
@@ -206,6 +236,25 @@ class ParserJob:
     def _run(self) -> None:
         global _CURRENT, _LAST
         try:
+            if self._runner is None:
+                with _CLAIM_LOCK:
+                    _CLAIM_LOCK.wait_for(lambda: self.status != "waiting" or _OWNER == self.owner)
+                    if self.status == "stopping":
+                        self.summary = {"stopped": True}
+                        self.status = "done"
+                        return
+                    self.status = "starting"
+                from core.parser.runner import ParserRunner
+                self._runner = ParserRunner(self.settings, log=self._on_log, progress=self._on_progress,
+                                            current_file=self._on_file, activity=self._on_activity,
+                                            file_result=self._on_result, park_progress=self._park,
+                                            restore_progress=self._restore)
+                with _CLAIM_LOCK:
+                    if self.status == "stopping":
+                        self.summary = {"stopped": True}
+                        self.status = "done"
+                        return
+                    self.status = "running"
             self.summary = self._runner.run() or {}
             self.status = "done"
         except BaseException as exc:          # shown on the page, never a silent death
@@ -217,17 +266,21 @@ class ParserJob:
             self.finished_at = time.time()
             self.current_file = ""
             with self._lock:
+                self._parked = 0
                 self._flight.clear()
+                self._touched.clear()
                 self._answers.clear()
+                self._trim_files(0)
             with _CLAIM_LOCK:
                 if _CURRENT is self:
                     _CURRENT = None
                 _LAST = self
-            release(self.owner)
+                release(self.owner)
             self._note_end()
             try:
                 from core.light_backup import checkpoint_sqlite
-                checkpoint_sqlite(self.settings, truncate=True, optimize=True)
+                if self._runner is not None:
+                    checkpoint_sqlite(self.settings, truncate=True, optimize=True)
             except Exception as exc:          # a checkpoint is housekeeping: the run itself is over
                 self._on_log(f"  сжатие журнала базы после запуска не удалось: {type(exc).__name__}: {exc}")
 
@@ -246,7 +299,13 @@ class ParserJob:
         self.current_file = str(path)
         with self._lock:
             number = self._number(str(path))
-            self._flight.setdefault(number, time.time())
+            now = time.time()
+            self._flight.setdefault(number, now)
+            self._activity_order += 1
+            self._touched[number] = self._activity_order
+            # A deferred file can enter a new pass. Until it answers, show it only in work.
+            for old in [entry for entry in self._recent if entry["id"] == number]:
+                self._recent.remove(old)
 
     def _on_activity(self, label: str, status: str, path: str) -> None:
         with self._lock:
@@ -254,7 +313,29 @@ class ParserJob:
             self.activity[str(label)] = {"status": str(status), "file": Path(str(path)).name if path else "",
                                          "file_id": number, "at": time.time()}
             if number in self._flight:        # (v5.44.160) the file's card: what each has said of it so far
+                self._activity_order += 1
+                self._touched[number] = self._activity_order
                 self._answers.setdefault(number, {})[str(label)] = str(status)
+
+    def _park(self, path: str):
+        """Move the pending preview into the same disk ticket as its reverse work."""
+        with self._lock:
+            number = self._numbers[path]
+            self._parked += 1
+            since = self._flight.pop(number)
+            self._touched.pop(number, None)
+            return number, since, self._answers.pop(number, {})
+
+    def _restore(self, path: str, progress) -> None:
+        with self._lock:
+            number, since, answers = progress
+            self._parked -= 1
+            self._files[number] = path
+            self._numbers[path] = number
+            self._flight[number] = since
+            self._answers[number] = answers
+            self._activity_order += 1
+            self._touched[number] = self._activity_order
 
     def _counts(self) -> dict:
         counts = dict(getattr(self._runner, "counts", {}) or {}) if self._runner is not None else {}
@@ -287,6 +368,7 @@ class ParserJob:
         with self._lock:
             number = self._number(str(path))
             self._flight.pop(number, None)
+            self._touched.pop(number, None)
             self._answers.pop(number, None)
             entry = {"id": number, "name": Path(str(path)).name, "kind": _kind(str(path)),
                      "status": str(getattr(result, "status", "") or ""), "reason": str(getattr(result, "reason", "") or ""),
@@ -295,6 +377,7 @@ class ParserJob:
             for old in [e for e in self._recent if e["id"] == number]:
                 self._recent.remove(old)
             self._recent.appendleft(entry)
+            self._trim_files(number)
 
     def _number(self, path: str) -> int:
         """The number of ``path`` in this run (under ``self._lock``); the oldest files no page shows any more
@@ -305,16 +388,19 @@ class ParserJob:
             number = self._last_number
             self._numbers[path] = number
             self._files[number] = path
-            if len(self._files) > FILES_KEEP:
-                shown = set(self._flight) | {e["id"] for e in self._recent} | {
-                    int(a.get("file_id") or 0) for a in self.activity.values()}
-                for old in sorted(self._files):
-                    if len(self._files) <= FILES_KEEP:
-                        break
-                    if old in shown:
-                        continue
-                    self._numbers.pop(self._files.pop(old), None)
+            self._trim_files(number)
         return number
+
+    def _trim_files(self, number: int) -> None:
+        if len(self._files) <= FILES_KEEP:
+            return
+        shown = set(self._flight) | {e["id"] for e in self._recent} | {
+            int(a.get("file_id") or 0) for a in self.activity.values()}
+        for old in list(self._files):
+            if len(self._files) <= FILES_KEEP:
+                break
+            if old != number and old not in shown:
+                self._numbers.pop(self._files.pop(old), None)
 
     def path_of(self, number: int) -> Path | None:
         """The file a page asks for by its number in this run (None — not a file of this run, or forgotten)."""
@@ -328,13 +414,13 @@ class ParserJob:
             lines = [line for line in self._log if line[0] > after][-max(1, limit):]
             activity = {k: dict(v) for k, v in self.activity.items()}
             last_seq = self._seq
-            # with the sites' queues thousands of files may wait for a slow site: a page shows the first of them
-            waiting = [(n, at) for n, at in self._flight.items() if n in self._files]
-            first = heapq.nsmallest(FLIGHT_SHOWN, waiting, key=lambda item: item[1])
+            # Keep the preview responsive even while older files wait behind a slow lane.
+            first = heapq.nlargest(FLIGHT_SHOWN, self._flight.items(),
+                                   key=lambda item: self._touched[item[0]])
             flight = [{"id": n, "name": Path(self._files[n]).name, "kind": _kind(self._files[n]), "since": int(at),
                        "sites": [[label, word] for label, word in (self._answers.get(n) or {}).items()],
-                       "stage": "read", "path": self._files[n]} for n, at in first]
-            flight_more = max(0, len(waiting) - len(flight))
+                       "stage": "read", "path": self._files[n]} for n, at in sorted(first)]
+            flight_more = self._parked + len(self._flight) - len(flight)
             recent = [dict(e) for e in self._recent]
         self._where(flight)
         counts = self._counts()

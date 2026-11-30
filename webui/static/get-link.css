@@ -39,7 +39,6 @@
 .gl .gl-go:disabled { cursor: progress; opacity: 0.75; }
 .gl .gl-step { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; color: var(--text); font-size: 14px; }
 .gl .gl-step.bad { color: var(--danger); }
-.gl .gl-step-more { flex: 1 1 100%; color: var(--muted); font-size: 13px; }
 .gl .gl-help { color: var(--muted); font-size: 13px; line-height: 1.5; }
 .gl .gl-help summary { cursor: pointer; width: max-content; max-width: 100%; }
 .gl .gl-help summary:hover { color: var(--text); }

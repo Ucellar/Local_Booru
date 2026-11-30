@@ -11,13 +11,13 @@ One loop (``_pass``) keeps the account of every file; the lanes and the workers 
 (``events``).  ``estimate`` — how long the run still takes, by the lanes' own pace and by the pace of reading and
 writing the files themselves (``Files``: on a big library the sites waited for files, not the files for the sites).
 
-Threads are created once per run and every HTTP session is reused — memory stays flat no matter how
-many files are processed: at most ``OPEN_FILES`` files wait for the sites' answers (the files waiting for
-reverse search do not count: as before, MD5 lookups go on while reverse search catches up).
+Threads and HTTP sessions are reused. OPEN_FILES bounds the MD5 window, MAX_ACTIVE_FILES the live states
+across stages. Prepared tickets behind a busy reverse service wait in a private, disk-backed per-run FIFO.
 """
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
 import time
@@ -36,6 +36,7 @@ from core.parser.lanes import (ASKING_AGAIN, OFF_HOW, Files, Open as _Open, Reve
                                WorkStage, breakdown, estimate)
 from core.parser.models import FileResult, Match
 from core.parser.pool import READ, PriorityPool
+from core.parser.reverse_spool import ReverseSpool
 from core.parser.reverse import build_reverse
 from core.parser.sites import SiteUnavailable, build_sites
 from core.parser.tally import Tally
@@ -46,7 +47,8 @@ __all__ = ["ParserRunner", "OPEN_FILES", "OFF_HOW", "ASKING_AGAIN", "MEDIA_EXTS"
 
 MEDIA_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".webm", ".mkv", ".mov", ".avi"}
 RETRY_MANIFEST = "_retry_nomatch_manifest.json"
-OPEN_FILES = 20000           # files waiting for the sites' answers: how far a fast site may run ahead of a slow one
+OPEN_FILES = 512           # files waiting for the sites' answers: how far a fast site may run ahead of a slow one
+MAX_ACTIVE_FILES = 1024      # live states across stages; parked reverse tickets reside on disk
 TIME_EVERY = 300.0           # seconds between the journal's lines «ВРЕМЯ …» (where the files' time went)
                              # (a site that takes no batches answers ~50 files a minute: the others go on meanwhile)
 
@@ -57,7 +59,11 @@ class ParserRunner:
                  progress: Callable[[int, int], None] = lambda _d, _t: None,
                  current_file: Callable[[str], None] = lambda _p: None,
                  activity: Callable[[str, str, str], None] = lambda _s, _st, _p: None,
-                 file_result: Callable[[str, FileResult], None] = lambda _p, _r: None):
+                 file_result: Callable[[str, FileResult], None] = lambda _p, _r: None,
+                 park_progress: Callable = lambda _path: None,
+                 restore_progress: Callable = lambda _path, _progress: None):
+        self.park_progress = park_progress
+        self.restore_progress = restore_progress
         self.settings = dict(settings)
         self.log = log
         self.progress = progress
@@ -71,7 +77,9 @@ class ParserRunner:
         self._rlanes: list = []               # the reverse-search services' queues of the pass going now
         self._files: Files | None = None      # the files' own stages of the pass going now: reading…
         self._stages: tuple = ()              # …writing, the stages after the sites (``WorkStage``)
+        self._finished_lanes = None
         self._flow: dict = {}                 # what ``estimate`` needs of the pass going now
+        self._spool = None
         self._open_now: dict = {}             # (v5.44.160) the files read and not answered yet, by path (``waits``)
         self._engine: ParserEngine | None = None      # the run going now (``site_again``)
         self._http: HttpClient | None = None
@@ -154,22 +162,41 @@ class ParserRunner:
         s = self.settings
         explicit = [Path(str(p)) for p in s.get("_parser_explicit_paths") or []]
         root = Path(str(s.get("root") or ""))
-        files: list[Path] = []
+
+        def media_under(folder: Path):
+            # os.walk continues with sibling folders if a directory disappears mid-scan.
+            def scan_error(error):
+                if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
+                    self.log(f"  папка пропущена: {error}")
+
+            for directory, _, names in os.walk(folder, onerror=scan_error):
+                for name in names:
+                    if Path(name).suffix.lower() in MEDIA_EXTS:
+                        candidate = Path(directory) / name
+                        if candidate.is_file():
+                            yield candidate
+
+        collected: set[Path] = set()
         if explicit:
             for p in explicit:
                 if p.is_dir():
-                    files += [x for x in p.rglob("*") if x.suffix.lower() in MEDIA_EXTS]
+                    collected.update(media_under(p))
                 elif p.is_file() and p.suffix.lower() in MEDIA_EXTS:
-                    files.append(p)
+                    collected.add(p)
         elif root.is_dir():
-            files = [x for x in root.rglob("*") if x.suffix.lower() in MEDIA_EXTS and x.is_file()]
+            collected.update(media_under(root))
         else:
             self.log(f"ПАПКА НЕ НАЙДЕНА: {root}")
             return []
-        files = sorted(set(files), key=lambda p: str(p).lower())
+        files = sorted(collected, key=lambda p: str(p).lower())
+        del collected
         self.log(f"НАЙДЕНО ФАЙЛОВ: {len(files)}")
         if not explicit and s.get("parser_skip_manga", True):
             files = self._without_manga(root, files)
+        elif explicit and s.get("parser_skip_manga", True) and root.is_dir() and s.get("root"):
+            # Explicit files still go to the media parser. Its manga worker services the scanned folder separately.
+            from core.parser_manga import RunWatch
+            self._manga = RunWatch(s, root, self.log)
 
         from core.tagger.results import has_copy_suffix, result_output_base
         out_base = result_output_base(s).resolve()
@@ -271,6 +298,10 @@ class ParserRunner:
         # files waited for a thread, 43 a minute): twenty times (60 with 3) fill ATF's lists of 20 — ATF answers no
         # more requests a minute for it, the files a minute grow
         after_workers = 1 if low_power else min(96, max(12, 20 * workers))
+        # Each worker can open a reader and a writer. Divide the 256 MiB page-cache
+        # budget across those connections, including the separate site and reverse lanes.
+        db_threads = after_workers + workers + reverse_workers + len(sites) + len(services) + 8
+        self.settings["_parser_sqlite_cache_mb"] = max(1, 256 // (2 * db_threads))
         site_pool = ThreadPoolExecutor(max_workers=max(2, min(8, len(sites) or 2)), thread_name_prefix="parser-site")
         batch = self._make_batch(ctx, sites, site_pool)
         engine = ParserEngine(ctx, sites, services, site_pool, batch=batch)
@@ -307,6 +338,11 @@ class ParserRunner:
             self._engine = None
             site_pool.shutdown(wait=True, cancel_futures=True)
             http.close_all()
+            from core.database.connection import reap_dead_pooled_connections
+            reap_dead_pooled_connections()
+            self._http = None
+            self._manga = None
+            self._late_filter = None
         summary = dict(counts, total=self._total, seconds=int(time.time() - started), stopped=self.stopped())
         self._log_summary(summary)
         self._log_switched_off(list(sites) + list(services), sent_to_nomatch=counts.get("nomatch", 0))
@@ -334,6 +370,7 @@ class ParserRunner:
         lanes = {site.host: _Lane(self, engine, site, events, fed_all) for site in engine.sites}
         rlanes = {service.name: ReverseLane(self, engine, service, events) for service in engine.reverse_services()}
         self._lanes, self._rlanes = list(lanes.values()), list(rlanes.values())
+        self._finished_lanes = None
         files = Files(workers)                    # the files' own stages: reading and writing on ``quick_pool``…
         files.unread = len(jobs)
         writes = WorkStage("writes", "Запись", "запись в библиотеку", workers, per_file=2.0)
@@ -343,6 +380,10 @@ class ParserRunner:
         self._files, self._stages = files, (writes, after)
         for lane in self._lanes + self._rlanes:
             lane.start()
+        spool = ReverseSpool([*engine.sites, *engine.services])
+        self._spool = spool
+        in_service = Counter()         # dispatched tickets, counted until the lane reports its answer
+        spill_failed = False
         todo = iter(jobs)
         reading = 0                               # files being read (``open_file``)
         in_lanes = 0                              # files some site has not answered yet (the window of the lanes)
@@ -385,7 +426,7 @@ class ParserRunner:
         def settle(job: FileJob, result: FileResult) -> None:
             self._tell(job, result)
             if result.status == "deferred" and not self.stopped():
-                deferred.append((job, result))
+                deferred.append((job, result.retry_at))
                 return
             counts[result.status] += 1
             self._count(total)
@@ -442,7 +483,7 @@ class ParserRunner:
 
         def next_service(entry: "_Open") -> None:
             """The file goes to the next service's lane — or, none left, to its answer."""
-            nonlocal tasks
+            nonlocal tasks, spill_failed
             if self.stopped():
                 give_up(entry, FileResult(entry.job.path, "skip", "остановлено"))
                 return
@@ -452,12 +493,47 @@ class ParserRunner:
             if service is None:
                 submit(after_pool, "found", entry, engine.reverse_finish, entry.ticket, [], counted=False)
                 return
+            name = service.name
+            lane = rlanes[name]
+            if (in_service[name] or lane.parked) and not spill_failed:
+                try:
+                    entry.progress = self.park_progress(str(entry.job.path))
+                    spool.put(name, entry)
+                except Exception as exc:
+                    if entry.progress is not None:
+                        self.restore_progress(str(entry.job.path), entry.progress)
+                        entry.progress = None
+                    # No disk space or a future ticket type that cannot be serialized: keep this
+                    # entry and use the bounded live window; previously parked rows still drain.
+                    self.log(f"Очередь обратного поиска на диске недоступна: {exc}")
+                    spill_failed = True
+                else:
+                    lane.parked += 1
+                    gone(entry)
+                    tasks += 1
+                    return
             tasks += 1
-            rlanes[service.name].put(entry)
+            in_service[name] += 1
+            lane.put(entry)
 
         try:
             while True:
+                # Only one live request per slow service. Restore its next ticket before admitting
+                # more reads; on stop the lane returns it without an HTTP request and abandon writes
+                # its existing site journal exactly as for a ticket that never went to disk.
+                for name, lane in rlanes.items():
+                    if lane.parked and not in_service[name] and reading + len(open_files) < MAX_ACTIVE_FILES:
+                        entry = spool.take(name)
+                        if entry.progress is not None:
+                            self.restore_progress(str(entry.job.path), entry.progress)
+                            entry.progress = None
+                        open_files.add(entry)
+                        self._open_now[str(entry.job.path)] = entry
+                        lane.parked -= 1
+                        in_service[name] += 1
+                        lane.put(entry)
                 while (reading < workers * 2 and reading + in_lanes < OPEN_FILES and not exhausted
+                       and reading + len(open_files) < MAX_ACTIVE_FILES
                        and not self.stopped() and not self._pause.is_set()):
                     job = next(todo, None)
                     if job is None:
@@ -566,6 +642,7 @@ class ParserRunner:
                 elif kind == "asked":                         # a service answered (in its own lane)
                     tasks -= 1
                     service, outcome = payload
+                    in_service[service.name] -= 1
                     if outcome is None:                       # the run stopped before it was asked
                         give_up(item, FileResult(item.job.path, "skip", "остановлено"))
                         continue
@@ -596,6 +673,12 @@ class ParserRunner:
                 lane.close()
             for lane in list(lanes.values()) + list(rlanes.values()):
                 lane.join()
+            self._spool = None
+            spool.close()
+            # Keep the visible counters, release the lanes and their engine, caches and event queue.
+            self._finished_lanes = self.lanes()
+            self._lanes, self._rlanes = [], []
+            self._flow = {}
         return deferred
 
     @staticmethod
@@ -643,6 +726,8 @@ class ParserRunner:
         seconds its work still takes with the files not read yet (``breakdown``: 0 — nothing to do or it keeps up,
         None — not known yet), the number the run's own estimate is the largest of; ``name`` — as ``estimate`` names
         it when it is the slowest."""
+        if self._finished_lanes is not None:
+            return [dict(row) for row in self._finished_lanes]
         files_now, site_lanes, reverse_lanes = self._files, list(self._lanes), list(self._rlanes)
         flow = self._flow
         work = self._stage_work(flow) if flow else ()
@@ -675,6 +760,9 @@ class ParserRunner:
         has its answer)."""
         entry = self._open_now.get(str(path))
         if entry is None:
+            spool = self._spool
+            if spool is not None and spool.contains(path):
+                return {"waiting": [], "found": False, "stage": "reverse"}
             return None
         try:
             hosts = set(entry.waiting)
@@ -823,7 +911,7 @@ class ParserRunner:
         horizon = time.time() + limit
         retry, keep = [], []
         for item in deferred:
-            (retry if not item[1].retry_at or item[1].retry_at <= horizon else keep).append(item)
+            (retry if not item[1] or item[1] <= horizon else keep).append(item)
         if not retry:
             return deferred
         deadline = time.monotonic() + limit

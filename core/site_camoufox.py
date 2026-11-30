@@ -14,6 +14,8 @@ import os
 import queue
 import signal
 import subprocess
+import sys
+from importlib.util import find_spec
 import tempfile
 import threading
 import time
@@ -22,12 +24,14 @@ from urllib.parse import urlsplit
 
 from core import shutdown
 from core.site_camoufox_worker import WORKER, BLOCKER_SCRIPT
+from core.video_region_reason import ACCESS_REASONS, REGION_REASONS
 
 MAX_WIRE = 48 * 1024 * 1024
 PAGE_WAIT = 45.0
 START_WAIT = 35.0
 _LOCK = threading.RLock()
 _CLIENT = None
+_PLAYER_CLIENT = None
 _FAILED = ""
 _SIGNIN: dict = {}       # explicitly supplied app cookies, retained across a worker restart (memory only)
 _LOG = logging.getLogger("local_booru.site_browser")
@@ -45,6 +49,14 @@ class Cancelled(Failed):
     """The caller no longer needs its browser request."""
 
 
+class PlayerRestricted(Failed):
+    """The public player requires participation, payment, login or protected playback."""
+
+    def __init__(self, reason: str, *, proxied: bool = False):
+        super().__init__(reason)
+        self.proxied = proxied
+
+
 def runtime() -> str:
     given = os.environ.get("LOCAL_BOORU_CAMOUFOX_PYTHON", "").strip()
     if given.lower() in ("off", "0", "false"):
@@ -59,6 +71,21 @@ def runtime() -> str:
 def available() -> bool:
     name = runtime()
     return bool(name and name != _FAILED)
+
+
+def _ordinary_browser():
+    if os.name != "nt" or find_spec("playwright") is None:
+        return ""
+    roots = [os.environ.get(key) for key in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")]
+    for app in ("Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe"):
+        for root in roots:
+            if root and (Path(root) / app).is_file():
+                return str(Path(root) / app)
+    return ""
+
+
+def public_player_available():
+    return available() or bool(_ordinary_browser())
 
 
 def _job(process):
@@ -96,7 +123,7 @@ def _job(process):
 
 
 class Worker:
-    def __init__(self, executable: str, stop_check=None):
+    def __init__(self, executable: str, stop_check=None, *, public_player=False, ordinary_browser=None):
         self.process = None
         self.job = None
         self._addon = None
@@ -106,17 +133,29 @@ class Worker:
         self._disposed = False
         options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
         try:
-            # Firefox routing skips HTTP redirects. A private session addon enforces the app's network rule
-            # before every network request; it never touches the user's installed browser or profile.
-            self._addon = tempfile.TemporaryDirectory(prefix="local-booru-browser-", ignore_cleanup_errors=True)
-            addon = Path(self._addon.name)
-            manifest = {"manifest_version": 2, "name": "Local Booru network rule", "version": "1.0",
-                        "browser_specific_settings": {"gecko": {"id": "network-rule@local-booru.local"}},
-                        "permissions": ["webRequest", "webRequestBlocking", "<all_urls>"],
-                        "background": {"scripts": ["background.js"]}, "incognito": "spanning"}
-            (addon / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-            (addon / "background.js").write_text(BLOCKER_SCRIPT, encoding="utf-8")
-            self.process = subprocess.Popen([executable, "-I", "-u", "-c", WORKER, str(addon)],
+            if ordinary_browser:
+                # Keep Chromium and the driver’s temporary files owned by this worker, even on cancellation.
+                self._addon = tempfile.TemporaryDirectory(prefix="local-booru-player-", ignore_cleanup_errors=True)
+                options["env"] = dict(os.environ, TEMP=self._addon.name, TMP=self._addon.name)
+                arguments = [sys.executable]
+                if not getattr(sys, "frozen", False):
+                    arguments += ["-u", str(Path(__file__).resolve().parents[1] / "app.py")]
+                arguments += ["--ordinary-public-player", ordinary_browser]
+            else:
+                # Firefox routing skips HTTP redirects. A private session addon enforces the app's network rule
+                # before every network request; it never touches the user's installed browser or profile.
+                self._addon = tempfile.TemporaryDirectory(prefix="local-booru-browser-", ignore_cleanup_errors=True)
+                addon = Path(self._addon.name)
+                manifest = {"manifest_version": 2, "name": "Local Booru network rule", "version": "1.0",
+                            "browser_specific_settings": {"gecko": {"id": "network-rule@local-booru.local"}},
+                            "permissions": ["webRequest", "webRequestBlocking", "<all_urls>"],
+                            "background": {"scripts": ["background.js"]}, "incognito": "spanning"}
+                (addon / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                (addon / "background.js").write_text(BLOCKER_SCRIPT, encoding="utf-8")
+                arguments = [executable, "-I", "-u", "-c", WORKER, str(addon)]
+                if public_player:
+                    arguments.append("--public-player")
+            self.process = subprocess.Popen(arguments,
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                             **options)
             self.job = _job(self.process)
@@ -147,7 +186,7 @@ class Worker:
             except queue.Full:
                 self.close()
 
-    def _answer(self, timeout: float, stop_check=None):
+    def _answer(self, timeout: float, stop_check=None, resource_handler=None):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.closed.is_set() or shutdown.is_shutting_down():
@@ -160,10 +199,18 @@ class Worker:
                 continue
             if not isinstance(answer, dict) or not answer.get("ok"):
                 raise Failed("Camoufox не получил страницу (сеть, проверка сайта или предел ответа)")
+            if "resource" in answer:
+                if resource_handler is None or not isinstance(answer["resource"], dict):
+                    raise Failed("неожиданный запрос от браузера")
+                response = resource_handler(answer["resource"])
+                packet = json.dumps(response, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+                self.process.stdin.write(packet + b"\n")
+                self.process.stdin.flush()
+                continue
             return answer
         raise Failed("Camoufox не дождался ответа сайта")
 
-    def call(self, action: str, timeout: float = 65.0, stop_check=None, **values):
+    def call(self, action: str, timeout: float = 65.0, stop_check=None, resource_handler=None, **values):
         packet = json.dumps({"action": action, **values}, ensure_ascii=True).encode("ascii") + b"\n"
         if len(packet) > 1024 * 1024:
             raise Failed("слишком большой запрос браузеру")
@@ -172,7 +219,7 @@ class Worker:
                 raise Failed("браузер остановлен")
             self.process.stdin.write(packet)
             self.process.stdin.flush()
-            return self._answer(timeout, stop_check)
+            return self._answer(timeout, stop_check, resource_handler)
         except Cancelled:
             self.close()
             raise
@@ -213,10 +260,13 @@ class Worker:
 
 
 def close() -> None:
-    global _CLIENT
+    global _CLIENT, _PLAYER_CLIENT
     client, _CLIENT = _CLIENT, None
+    player, _PLAYER_CLIENT = _PLAYER_CLIENT, None
     if client is not None:
         client.close()
+    if player is not None:
+        player.close()
 
 
 def _client(stop_check=None):
@@ -299,6 +349,103 @@ def fetch_bytes(url: str, referer: str = "", limit: int = 0) -> tuple:
     if len(body) > min(32 * 1024 * 1024, limit or 32 * 1024 * 1024):
         raise Failed("браузер прислал слишком большой ответ")
     return int(result["status"]), body, str(result.get("type") or "")
+
+
+def player_source(frame: str, referer: str, stop_check=None) -> str:
+    """The HTTPS media request a player's page makes to its own site after Play, the browser keeping its own
+    connection — any player (until 5.44.209: only Streamcl reached from JAVCL); tried when the observed Play of
+    :func:`public_player_source` found nothing (``core/video_embeds.render_play``)."""
+    from core.site_browser import site_of
+
+    def at(url, site=""):
+        return (url.scheme == "https" and bool(url.hostname) and url.port in (None, 443)
+                and url.path.startswith("/") and len(url.path) > 1
+                and (not site or site_of(url.hostname) == site))
+
+    deadline = time.monotonic() + 40.0
+
+    def stopped():
+        return (stop_check is not None and stop_check()) or time.monotonic() >= deadline
+
+    try:
+        player, page = urlsplit(frame), urlsplit(referer)
+        if not at(player) or page.scheme != "https" or not page.hostname:
+            return ""
+        player_site = site_of(player.hostname)
+        if not available() or stopped():
+            return ""
+        _url(frame)
+        _url(referer)
+        with _turn(stopped):
+            result = _client(stopped).call("player_source", frame=frame, referer=referer,
+                                           timeout=22.0, stop_check=stopped)
+        source = result.get("source") or ""
+        if isinstance(source, dict):
+            if source.get("restricted") in ACCESS_REASONS:
+                raise PlayerRestricted(source["restricted"])
+            if source.get("reason") in REGION_REASONS:
+                raise PlayerRestricted(source["reason"])
+            return ""
+        parsed = urlsplit(source)
+        if at(parsed, player_site) and parsed.path.lower().endswith((".mp4", ".m3u8")) and not stopped():
+            return source
+    except PlayerRestricted:
+        raise
+    except (Failed, Unavailable, ValueError):
+        pass
+    return ""
+
+
+def public_player_source(frame: str, referer: str, stop_check=None, *, direct: bool = False,
+                         playback_post: bool = False) -> dict:
+    """Observe one anonymous playback; each Play has its own HTTP session and browser context."""
+    global _PLAYER_CLIENT
+    from core.video_hls import StreamError
+    from core.video_stream_http import web_address
+    from core.video_player_http import PlayerHTTP
+    from core.network import PermanentlyDisabledHostError
+
+    try:
+        _url(frame)
+        _url(referer)
+        frame = urlsplit(web_address(frame, referer))._replace(fragment="").geturl()
+        if stop_check and stop_check():
+            return {}
+        with _turn(stop_check):
+            if _PLAYER_CLIENT is None or _PLAYER_CLIENT.closed.is_set():
+                if available():
+                    try:
+                        _PLAYER_CLIENT = Worker(runtime(), stop_check, public_player=True)
+                    except Unavailable:
+                        _PLAYER_CLIENT = None
+                if _PLAYER_CLIENT is None or _PLAYER_CLIENT.closed.is_set():
+                    browser_path = _ordinary_browser()
+                    if not browser_path:
+                        raise Unavailable("Для JavaScript-плеера нужен Microsoft Edge или Google Chrome и Playwright")
+                    _PLAYER_CLIENT = Worker(sys.executable, stop_check, ordinary_browser=browser_path)
+            transport = PlayerHTTP(referer, direct=direct, playback_frame=frame if playback_post else "")
+            try:
+                response = _PLAYER_CLIENT.call("public_player", frame=frame, referer=referer,
+                                               playback_post=playback_post, resource_handler=transport.fetch,
+                                               timeout=25.0, stop_check=stop_check)
+            finally:
+                transport.close()
+        result = response.get("source") or {}
+        if playback_post and isinstance(result.get("refused_status"), int):
+            raise PlayerRestricted(f"Плеер отклонил запрос воспроизведения (HTTP {result['refused_status']})")
+        if result.get("restricted") in ACCESS_REASONS:
+            raise PlayerRestricted(result["restricted"], proxied=transport.proxied)
+        if result.get("reason") in REGION_REASONS:
+            if transport.proxied:
+                return {"reason": result["reason"], "proxied": True}
+            return {"reason": result["reason"]}
+        if result.get("url") and result.get("type"):
+            return {"url": web_address(result["url"], referer), "type": result["type"]}
+    except PlayerRestricted:
+        raise
+    except (Failed, Unavailable, ValueError, StreamError, PermanentlyDisabledHostError):
+        pass
+    return {}
 
 
 def share_cookies(origin: str, cookies: list, *, forget: bool = False) -> int:

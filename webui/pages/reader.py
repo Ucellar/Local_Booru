@@ -438,6 +438,40 @@ def _keys(book: Book) -> str:
             f'{chapters}<span aria-hidden="true">·</span><kbd>Home</kbd><kbd>End</kbd><i>первая / последняя</i></span>')
 
 
+SPREADS = {"auto": "авто", "on": "всегда", "off": "выкл"}    # (v5.44.233) «Две страницы» — prefs.manga_spread
+SPREAD_HINT = ("Две страницы рядом, как в книге: «авто» — когда окно достаточно широкое, «всегда», «выкл». "
+               "Первая страница и страница-разворот стоят одни")
+
+
+def _spread() -> str:
+    from webui import prefs
+    value = str(prefs.load().get("manga_spread") or "auto")
+    return value if value in SPREADS else "auto"
+
+
+def _spread_button(cls: str) -> str:
+    now = _spread()
+    return (f'<button type="button" class="{cls}" data-rd="spread" data-spread="{now}" '
+            f'aria-pressed="{"false" if now == "off" else "true"}" title="{esc(SPREAD_HINT)}">'
+            f'Две страницы: <span data-rd-spread-word>{SPREADS[now]}</span></button>')
+
+
+FLIP_HINT = ("Страница листается, как в книге: возьмите её пальцем или мышью — край идёт за рукой, и вверх, и вниз, "
+             "бумага загибается. «нет» — страницы сменяются сразу")
+
+
+def _flip() -> str:
+    from webui import prefs
+    return "off" if str(prefs.load().get("manga_flip") or "book") == "off" else "book"
+
+
+def _flip_button(cls: str) -> str:
+    now = _flip()
+    return (f'<button type="button" class="{cls}" data-rd="flip" data-flip="{now}" '
+            f'aria-pressed="{"true" if now == "book" else "false"}" title="{esc(FLIP_HINT)}">'
+            f'Листать как книгу: <span data-rd-flip-word>{"да" if now == "book" else "нет"}</span></button>')
+
+
 def _width() -> str:
     from webui import prefs
     value = str(prefs.load().get("manhwa_width") or "900")
@@ -466,6 +500,8 @@ def _ways(book: Book) -> str:
             f'data-mode="{key}" aria-pressed="{"true" if book.mode == key else "false"}">{label}</button>'
             for key, label in (("ltr", "слева направо"), ("rtl", "справа налево"))) + "</span>")
     out = f'<span class="rd-opt">Как читать: {seg}{dirs}</span>'
+    if pages:                                    # (v5.44.233) the spread: two pages side by side
+        out += f'<span class="rd-opt rd-spread-opt">{_spread_button("rd-link")}{_flip_button("rd-link")}</span>'
     if not pages:
         width = _width()
         out += ('<span class="rd-opt rd-widths" role="group" aria-label="Ширина ленты">Ширина: ' + "".join(
@@ -523,7 +559,9 @@ def _phone_bottom(book: Book) -> str:
             f'max="{max(1, total)}" value="{shown}" data-rd="slider" aria-label="Страница"'
             f'{" dir=rtl" if book.mode == "rtl" else ""}><span class="rd-slider-max" data-rd-total>{total}</span></div>'
             f'<div class="rd-how"><span>Как читать</span><div class="rd-seg3" role="group" aria-label="Как читать">'
-            f'{ways}</div></div></footer>')
+            f'{ways}</div></div>'
+            + (f'<div class="rd-how rd-how-spread">{_spread_button("rd-spread-btn")}'
+               f'{_flip_button("rd-spread-btn")}</div>' if book.mode != "strip" else "") + '</footer>')
 
 
 # ── the chapter itself ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -543,9 +581,11 @@ def _stage(book: Book) -> str:
         back = book.page_href(k) if k > 0 else ((before.last or before.href) if before else book.home)
         on = book.page_href(k + 2) if k + 1 < total else book.page_href("end")
     left, right = (on, back) if book.mode == "rtl" else (back, on)
-    return (f'<div class="rd-stage" data-rd-stage{" hidden" if at_end else ""}>'
+    # (v5.44.233) the sheet: the page, and the page beside it when the reader shows a spread (reader.js)
+    return (f'<div class="rd-stage" data-rd-stage{" hidden" if at_end else ""}><div class="rd-sheet" data-rd-sheet>'
             f'<img class="reader-image rd-page" src="{esc(first["src"])}" alt="Страница {k + 1} из {total}"{size} '
             f'decoding="async" draggable="false">'
+            f'<img class="reader-image rd-page2" alt="" decoding="async" draggable="false" hidden></div>'
             f'<a class="rd-zone rd-zone-l" href="{esc(left)}" draggable="false" aria-label="'
             f'{"Дальше" if book.mode == "rtl" else "Назад"}"></a><a class="rd-zone rd-zone-r" href="{esc(right)}" '
             f'draggable="false" aria-label="{"Назад" if book.mode == "rtl" else "Дальше"}"></a>'
@@ -606,7 +646,7 @@ def _data(book: Book, place: str, width: str) -> str:
         "chapter": book.row.key, "label": book.row.label, "full": book.row.full, "name": book.name,
         "page": book.page, "part": book.part, "pages": book.pages, "href": book.href, "base": book.base,
         "progress": book.progress, "modeApi": book.mode_api, "chapterApi": book.chapter_api, "siteApi": book.site_api,
-        "home": book.home, "single": book.single, "place": place, "width": width,
+        "home": book.home, "single": book.single, "place": place, "width": width, "spread": _spread(), "flip": _flip(),
         "prev": {"href": before.href, "last": before.last or before.href, "label": before.label} if before else None,
         "next": ({"href": nxt.start or nxt.href, "label": nxt.label, "glue": nxt.glue} if nxt else None),
     }

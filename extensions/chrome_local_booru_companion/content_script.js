@@ -13,7 +13,7 @@ const LB = {
   sub: null, blocked: 0,
 };
 const OWN_NODES = '.lb-known-badge,.lb-companion-toast,.lb-selection-toolbar,.lb-blocked-label,.lb-fav';
-const CARD_SELECTOR = 'article,.post-preview,.thumbnail-preview,.thumb,.image-list span,.content span,.post,.preview,li,[data-id],[data-post-id]';
+const CARD_SELECTOR = '.postContainer,.post-container,.post-card,article,.post-preview,.thumbnail-preview,.thumb,.image-list span,.content span,.post,.preview,li,[data-id],[data-post-id]';
 const MAIN_MEDIA_SELECTOR = '#image,#main_image,#image-container img,#image-container video,.image-container img,.image-container video,#gelcomVideoPlayer,video';
 
 function canonicalHost() {
@@ -28,9 +28,21 @@ function canonicalHost() {
 }
 function absUrl(v) { try { return v ? new URL(v, location.href).href.replace(/\/$/, '') : ''; } catch (_) { return ''; } }
 function md5FromText(text) { const m = String(text || '').match(/(?:^|[^0-9a-f])([0-9a-f]{32})(?:[^0-9a-f]|$)/i); return m ? m[1].toLowerCase() : ''; }
+const REACTOR_HOSTS = new Set(['fapreactor.com', 'pornreactor.cc', 'joyreactor.cc', 'reactor.cc', 'joyreactor.com', 'safereactor.cc']);
+
+function reactorPostId(url) {
+  try {
+    const u = new URL(url, location.href);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    if (!REACTOR_HOSTS.has(host) || !['http:', 'https:'].includes(u.protocol) || u.username || u.password) return '';
+    return u.pathname.match(/^\/post\/([1-9]\d*)\/?$/)?.[1] || '';
+  } catch (_) { return ''; }
+}
 function postIdFromUrl(url) {
   try {
     const u = new URL(url, location.href);
+    const reactor = reactorPostId(url);
+    if (reactor) return reactor;
     const id = u.searchParams.get('id');
     if (id && /^\d+$/.test(id)) return id;
     const m = u.pathname.match(/\/(?:posts|post\/show|artworks)\/(\d+)/);
@@ -111,16 +123,32 @@ function tagCategory(el) {
   const m = String(holder.className || '').match(/tag-type-([a-z0-9]+)/i);
   return TAG_TYPES[named] || (m && TAG_TYPES[m[1].toLowerCase()]) || 'general';
 }
-function extractGroups(root) {
+const E621_TAG_CATEGORIES = { 0: 'general', 1: 'artist', 3: 'copyright', 4: 'character', 5: 'species',
+  6: 'invalid', 7: 'meta', 8: 'lore' };
+function isE621() { return ['e621.net', 'e926.net'].includes(canonicalHost()); }
+function extractGroups(root, current) {
   const groups = { general: [] };
   const seen = new Set();
-  const add = (value, el) => {
+  const add = (value, el, kind) => {
     const tag = normalizeTag(value);
     if (!tag || JUNK_TAGS.has(tag.toLowerCase()) || seen.has(tag)) return;
     seen.add(tag);
-    const category = tagCategory(el);
+    const category = kind || tagCategory(el);
     (groups[category] = groups[category] || []).push(tag);
   };
+  if (isE621()) {
+    if (!current) return groups;
+    for (const row of querySafe(root, '#tag-list li')) {
+      const link = row.querySelector('a.search-tag');
+      const numeric = [...row.classList].find(name => /^category-\d+$/.test(name));
+      const kind = row.getAttribute('data-category') || '';
+      const category = E621_TAG_CATEGORIES[kind] || TAG_TYPES[kind] || (numeric && E621_TAG_CATEGORIES[numeric.slice(9)]);
+      const name = row.getAttribute('data-tag-name') || link?.getAttribute('data-tag-name')
+        || (category && (row.getAttribute('data-name') || link?.textContent));
+      if (name && !/(?:^|[\s_])[+-]|\*/.test(name)) add(name, row, category);
+    }
+    return groups;
+  }
   const rules = (LB.profile && LB.profile.selectors && LB.profile.selectors.tags) || [];
   let found = 0;
   for (const rule of rules) {
@@ -203,16 +231,24 @@ function authorData() {
 function isPostLink(a) {
   const url = absUrl(a && a.href);
   if (!url) return false;
+  if (reactorPostId(url)) return true;
   if (/page=post[^#]*[?&]s=view/i.test(url) || /\/(?:posts|post\/show|artworks)\/\d+/i.test(url)) return true;
   return ((LB.profile && LB.profile.post_url_patterns) || []).some(p => { try { return wildcardRegex(p).test(url); } catch (_) { return false; } });
 }
 function candidateLinks(root) { return querySafe(root || document, 'a[href]').filter(isPostLink); }
 function isPostPage() {
+  if (reactorPostId(location.href)) return true;
+  if (isE621()) return /^\/posts\/\d+\/?$/.test(location.pathname);
   const here = absUrl(location.href);
   if (/\/(?:posts|post\/show|artworks)\/\d+/i.test(location.pathname) || /page=post[^#]*[?&]s=view/i.test(location.href)) return true;
   return ((LB.profile && LB.profile.post_url_patterns) || []).some(p => { try { return wildcardRegex(p).test(here); } catch (_) { return false; } });
 }
 function samePost(url, other) {
+  const reactor = reactorPostId(url), otherReactor = reactorPostId(other);
+  if (reactor || otherReactor) {
+    return !!reactor && reactor === otherReactor && new URL(url, location.href).hostname.replace(/^www\./, '') ===
+      new URL(other, location.href).hostname.replace(/^www\./, '');
+  }
   const a = postIdFromUrl(url), b = postIdFromUrl(other);
   if (a && b) return a === b;
   return absUrl(url) === absUrl(other);
@@ -241,6 +277,13 @@ function mainMedia(target) {
   return best;
 }
 function currentPostCard(target) {
+  const reactor = reactorPostId(location.href);
+  if (reactor) {
+    return document.getElementById('postContainer' + reactor)
+      || document.querySelector(`[data-post-id="${reactor}"], article.post`)
+      || document.querySelector('h1.post-title, h1')
+      || document.querySelector('head title');
+  }
   const media = mainMedia(target);
   if (!media) return null;
   let card = media.closest('#image-container,.image-container,#gelcomVideoContainer,figure') || media.parentElement;
@@ -253,7 +296,7 @@ function buildItem(card, postUrl, current, target) {
   if (!card.getAttribute(LB.cardAttr)) card.setAttribute(LB.cardAttr, 'lb-' + (LB.seq++));
   card.classList.add('lb-companion-card');
   const mediaUrls = collectMediaUrls(card, target, current);
-  const groups = extractGroups(current ? document : card);
+  const groups = extractGroups(current ? document : card, current);
   const html = String(card.outerHTML || '').slice(0, 20000);
   const rules = (LB.profile && LB.profile.selectors) || {};
   const md5 = md5FromRules(card, rules.md5) || regexExtract(html, rules.md5, postUrl) || md5FromText(html + ' ' + mediaUrls.join(' '));
@@ -262,8 +305,9 @@ function buildItem(card, postUrl, current, target) {
   const dims = mediaDimensions(current ? (card.querySelector('img,video') ? card : document) : card);
   const author = current ? authorData() : { author_name: '', author_id: '' };
   const item = {
-    key: card.getAttribute(LB.cardAttr), identity_v: 2, site: canonicalHost(), post_id: pid, post_url: postUrl, page_url: absUrl(location.href),
+    key: card.getAttribute(LB.cardAttr), identity_v: 2, site: reactorPostId(postUrl) ? new URL(postUrl).hostname.replace(/^www\./, '') : canonicalHost(), post_id: pid, post_url: postUrl, page_url: absUrl(location.href),
     file_url: mediaUrls[0] || '', media_urls: mediaUrls, md5, groups, tags: flattenGroups(groups), page_title: document.title || '',
+    tag_origin: current && isE621() ? 'e621_post_tags' : '',
     is_post_page: !!current, width: dims.width, height: dims.height, original_source: current ? originalSource() : '',
     notes: extractNotes(current ? document : card), ...author, family: current ? familyFromPage(pid) : {},
   };
@@ -308,7 +352,7 @@ function collectItems() {
     out.push(item);
     if (out.length >= 500) break;
   }
-  if (!out.length) { const item = itemFromTarget(LB.lastContextTarget); if (item && item.media_urls.length) out.push(item); }
+  if (!out.length) { const item = itemFromTarget(LB.lastContextTarget); if (item && (item.media_urls.length || reactorPostId(item.post_url))) out.push(item); }
   return out;
 }
 function cardByKey(key) { try { return document.querySelector('[' + LB.cardAttr + '="' + CSS.escape(key) + '"]'); } catch (_) { return null; } }
@@ -978,7 +1022,7 @@ async function checkPage() {
 function scheduleCheck() { clearTimeout(LB.pendingTimer); LB.pendingTimer = setTimeout(checkPage, 350); }
 async function importContext() {
   const item = itemFromTarget(LB.lastContextTarget);
-  if (!item || !item.media_urls.length) { toast('Не найдено медиа'); return; }
+  if (!item || (!item.media_urls.length && !reactorPostId(item.post_url))) { toast('Не найдено медиа'); return; }
   if (canonicalHost() === 'pixiv.net' && item.post_id) {
     const r = await chrome.runtime.sendMessage({ type: 'LB_PIXIV_IMPORT_WORK', illustId: item.post_id });
     toast(sentText(r, 'Pixiv work отправлена: ' + Number(r && r.submitted || 1)));

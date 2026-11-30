@@ -36,6 +36,7 @@ TWINS = ((re.compile(r"/"), "/m/", False), (re.compile(r"/posts"), "/m/posts", T
          (re.compile(r"/online"), "/m/online", True),                     # (v5.44.82) a chapter read from a site
          (re.compile(r"/manga/read"), "/m/manga/read", True),             # (v5.44.148) a gallery of nhentai read so
          (re.compile(r"/(manga|manhwa|videos)/feed"), r"/m/\1/feed", True),           # (v5.44.105) «Лента»
+         (re.compile(r"/(manga|manhwa|videos)/list"), r"/m/\1/list", True),           # (v5.44.232) «Мой список»
          (re.compile(r"/(manga|manhwa)/title"), r"/m/\1/title", True),               # and the title's page
          (re.compile(r"/title"), "/m/title", True),                     # (v5.44.119) any way in to the title's page
          (re.compile(r"/videos/watch"), "/m/videos/watch", True),                     # (v5.44.106) «Смотреть»
@@ -75,6 +76,7 @@ def register(router) -> None:
     router.add("GET", r"/m/?", home)
     router.add("GET", r"/m/hello", hello)                                  # (v5.44.69) the phone as an app
     router.add("GET", r"/m/offline", offline)
+    router.add("GET", r"/m/taken", taken)                                  # (v5.44.234) «С собой»
     router.add("GET", r"/m/manifest\.webmanifest", manifest)
     router.add("GET", r"/m/icon/(?P<mask>mask-)?(?P<size>180|192|512)\.png", icon)
     router.add("GET", r"/m/sw\.js", service_worker)
@@ -246,6 +248,46 @@ def mode_switch() -> str:
             f'{svg(DOWN, size=14, width=2)}</label>')
 
 
+TAKE_SCRIPT = "phone-take"          # (v5.44.234) «Взять с собой»: static/phone-take.js
+
+
+def take_box(title: str, kind: str, items: list) -> str:
+    """(v5.44.234) «Взять с собой» of a title's page of the phone: its chapters are kept on the phone and read
+    without the computer (``static/phone-take.js`` keeps them, the phone's service worker gives them back).
+    ``items`` — [{"href": the chapter's reader, "label", "read"}] in the order they are read; ``kind`` — "manga" or
+    "manhwa".  "" — nothing to take."""
+    if not items:
+        return ""
+    import json
+    data = json.dumps({"title": title, "kind": kind, "items": items}, ensure_ascii=False).replace("</", "<\\/")
+    return (f'<section class="m-take" data-take-box><script type="application/json" data-take-data>{data}</script>'
+            f'<button type="button" class="m-button m-quiet m-take-open" data-take-open aria-expanded="false">'
+            f'{svg(DOWN, size=18, width=2)}<span data-take-word>Взять с собой</span></button>'
+            f'<div class="m-take-more" data-take-more hidden>'
+            f'<p class="m-muted">Главы сохранятся на телефоне и будут читаться без связи с компьютером.</p>'
+            f'<div class="m-take-buttons"><button type="button" class="m-button" data-take="unread" hidden></button>'
+            f'<button type="button" class="m-button m-quiet" data-take="all" hidden></button>'
+            f'<button type="button" class="m-button m-quiet" data-take="drop" hidden></button>'
+            f'<button type="button" class="m-button m-quiet" data-take="stop" hidden>Остановить</button></div>'
+            f'<p class="m-take-said" data-take-said role="status"></p>'
+            f'<p><a class="m-link" href="/m/taken">Всё, что взято с собой</a></p></div></section>')
+
+
+def taken(req: Request) -> Response:
+    """(v5.44.234) «С собой» — the chapters kept on the phone (``static/phone-take.js`` draws them from the phone's
+    own memory): the page is kept by the service worker too, it is how they are found without the computer."""
+    body = """
+<section class="m-taken" data-taken-page>
+  <p class="m-muted m-pad" data-taken-none>Пока ничего не взято. Откройте мангу или манхву и нажмите «Взять с собой» —
+    её главы сохранятся на телефоне и будут читаться без связи с компьютером.</p>
+  <p class="m-muted m-pad" data-taken-cannot hidden></p>
+  <div data-taken-list></div>
+  <p class="m-muted m-pad" data-taken-size hidden></p>
+</section>"""
+    return Response(200, phone_frame("С собой", body, heading="С собой", back="/m/", scripts=(TAKE_SCRIPT,),
+                                     kind="m-taken-page").encode("utf-8"), headers={"Cache-Control": "no-cache"})
+
+
 def mark_box(kind: str, item_id: str, found) -> str:
     """(v5.44.122) «Это хентай» / «Это не хентай» of a title of a library on the phone — the computer's button and API
     (``/api/content-mark``, its action — ``phone.js``): ``kind`` — "manga", "manhwa" or "series", ``found`` — its
@@ -276,6 +318,8 @@ def phone_frame(title: str, body: str, *, active: str = "", heading: str = "", b
     if not bare:                                   # (v5.44.120) ⬇ «Загрузки» with its number, in every page's bar
         from webui.pages import downloads
         top = downloads.phone_badge() + top
+    if set(scripts).intersection(("phone-get", "series")):
+        scripts = ("video-follow", *scripts)
     return f"""<!doctype html>
 <html lang="ru">
 <head>
@@ -388,8 +432,9 @@ def offline(req: Request) -> Response:
       компьютере, и на телефоне).</li></ul>
   <p class="m-muted" data-last-seen hidden></p>
   <p><a class="m-button" href="/m/" data-reload>Попробовать снова</a></p>
+  <p data-taken-link hidden><a class="m-button m-quiet" href="/m/taken">Читать взятое с собой</a></p>
 </section>"""
-    return Response(200, phone_frame("Компьютер не отвечает", body, tabs=False, bare=True,
+    return Response(200, phone_frame("Компьютер не отвечает", body, tabs=False, bare=True, scripts=(TAKE_SCRIPT,),
                                      kind="m-offline-page").encode("utf-8"), headers={"Cache-Control": "no-cache"})
 
 

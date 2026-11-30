@@ -254,7 +254,45 @@ html:has(.rd[data-mode="strip"]) { overflow-anchor: none; }      /* the strip ke
 }
 .rd .rd-stage.rd-zoomed { cursor: grab; touch-action: none; }
 .rd .rd-stage :is(img, a) { -webkit-user-drag: none; }   /* a page dragged is the reader's, not the browser's drag */
-.rd .rd-page {
+/* (v5.44.233) the sheet: the page, and the page beside it in a spread (two pages side by side, as in a book) */
+.rd .rd-sheet { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; min-width: 0;
+  pointer-events: none; }
+.rd[data-dir="rtl"] .rd-stage.rd-spread .rd-sheet { flex-direction: row-reverse; }
+.rd .rd-page2[hidden] { display: none; }
+/* (v5.44.235) the leaf — a page turned as in a book (reader.js makeLeaf, drawLeaf): a layer above the sheet, which
+   is hidden while it turns.  The page is folded along a crease: «base» — the pages under it, «cast» — the fold's
+   shadow on them, «keep» — the pages with the leaf's page, cut along the crease, «back» — the part turned over (its
+   other side), «glow» — its roundness.  The cuts, the matrix of «back» and the shades are set by the script. */
+.rd .rd-stage.rd-flipping .rd-sheet { visibility: hidden; }
+.rd .rd-flip { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.rd-phone .rd-flip { --rd-ground: #000; }
+.rd .rd-flip :is(.rd-flip-base, .rd-flip-cast, .rd-flip-keep, .rd-flip-over, .rd-flip-back, .rd-flip-glow) {
+  position: absolute; inset: 0; }
+.rd .rd-flip :is(.rd-flip-base, .rd-flip-keep, .rd-flip-back) { background: var(--rd-ground); }
+.rd .rd-flip-back { transform-origin: 0 0; will-change: transform; }
+/* (v5.44.237) the shadow of the turned part: the page's sheet turned over the crease as the part is, a soft shadow all
+   round it (one piece — round at the corners), kept on the part's side of the crease (reader.js ``drawLeaf``) */
+.rd .rd-flip-wake { position: absolute; left: 0; top: 0; width: 8000px; height: 4000px; overflow: hidden;
+  transform-origin: 0 0; will-change: transform; }
+.rd .rd-flip-fall { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform, opacity;
+  box-shadow: 0 0 18px 2px rgb(0 0 0 / 0.5), 0 0 4px rgb(0 0 0 / 0.22); }
+/* one page turned alone: its back is the page itself seen through the paper */
+.rd .rd-flip.one .rd-flip-back { background: none; }
+.rd .rd-flip-paper { position: absolute; background: rgb(244 241 235 / 0.78); }
+.rd .rd-flip-sheet { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: flex;
+  align-items: center; justify-content: center; }
+.rd[data-dir="rtl"] .rd-flip-sheet.two { flex-direction: row-reverse; }
+.rd .rd-flip-page { display: block; width: auto; height: auto; max-width: 100%; max-height: 100%;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 14%, transparent), 0 6px 22px rgba(0, 0, 0, 0.16); }
+.rd-phone .rd-flip-page { box-shadow: none; }
+.rd .rd-flip-sheet.two .rd-flip-page { max-width: 50%; }
+.rd .rd-flip-sheet.two::after, .rd .rd-stage.rd-spread .rd-sheet::after {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 50%; width: 36px; margin-left: -18px; pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgb(0 0 0 / 0.16) 45%, rgb(0 0 0 / 0.22) 50%, rgb(0 0 0 / 0.16) 55%, transparent); }
+/* a spread's gutter: the pages meet as in a book */
+.rd .rd-stage.rd-spread .rd-sheet { position: relative; }
+.rd .rd-stage.rd-spread :is(.rd-page, .rd-page2) { max-width: 50%; }
+.rd :is(.rd-page, .rd-page2) {
   display: block;
   max-width: 100%;
   max-height: 100%;
@@ -266,7 +304,7 @@ html:has(.rd[data-mode="strip"]) { overflow-anchor: none; }      /* the strip ke
   /* a white page on a light look keeps its edge */
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 14%, transparent), 0 6px 22px rgba(0, 0, 0, 0.16);
 }
-.rd .rd-page.loading { opacity: 0.35; }
+.rd .rd-page.loading, .rd .rd-page2.loading { opacity: 0.35; }
 .rd .rd-zone { position: absolute; top: 0; bottom: 0; width: 50%; }
 .rd .rd-zone-l { left: 0; }
 .rd .rd-zone-r { right: 0; }
@@ -286,8 +324,8 @@ html:has(.rd[data-mode="strip"]) { overflow-anchor: none; }      /* the strip ke
   font-size: 13px;
 }
 /* (Плавные переходы) the page comes from the side it was turned to */
-:where(:root[data-motion="on"]) .rd .rd-stage[data-turn="next"] .rd-page { animation: rd-come-next 0.16s ease-out; }
-:where(:root[data-motion="on"]) .rd .rd-stage[data-turn="prev"] .rd-page { animation: rd-come-prev 0.16s ease-out; }
+:where(:root[data-motion="on"]) .rd .rd-stage[data-turn="next"] :is(.rd-page, .rd-page2) { animation: rd-come-next 0.16s ease-out; }
+:where(:root[data-motion="on"]) .rd .rd-stage[data-turn="prev"] :is(.rd-page, .rd-page2) { animation: rd-come-prev 0.16s ease-out; }
 @keyframes rd-come-next { from { opacity: 0.4; translate: 14px 0; } }
 @keyframes rd-come-prev { from { opacity: 0.4; translate: -14px 0; } }
 
@@ -437,7 +475,7 @@ html:has(.rd[data-mode="strip"]) { overflow-anchor: none; }      /* the strip ke
   .rd .rd-book { padding: 8px 8px 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .rd .rd-page { transition: none; }
+  .rd :is(.rd-page, .rd-page2) { transition: none; }
   .rd .rd-panel { transition: none; }
 }
 
@@ -555,7 +593,12 @@ html:has(.rd[data-mode="strip"]) { overflow-anchor: none; }      /* the strip ke
 /* a page at a time: the whole screen */
 .rd-phone .rd-book { position: fixed; inset: 0; display: block; padding: 0; }
 .rd-phone .rd-stage { position: absolute; inset: 0; height: auto; display: grid; place-items: center; background: #000; }
-.rd-phone .rd-page { max-width: 100%; max-height: 100%; box-shadow: none; }
+.rd-phone :is(.rd-page, .rd-page2) { max-width: 100%; max-height: 100%; box-shadow: none; }
+.rd-phone .rd-stage.rd-spread :is(.rd-page, .rd-page2) { max-width: 50%; }
+.rd-phone .rd-how-spread { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+.rd-phone .rd-spread-btn { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--rd-line, #3d3d3d);
+  background: none; color: var(--text); font-size: 13px; }
+.rd-phone .rd-spread-btn[aria-pressed="true"] { border-color: var(--accent); }
 .rd-phone .rd-zone { width: 30%; }
 .rd-phone .rd-problem { bottom: auto; top: 50%; background: #3a1d1d; border: 0; color: #fff; }
 .rd-phone .rd-end { position: absolute; inset: 0; min-height: 0; padding: 100px 22px 40px; background: #000;

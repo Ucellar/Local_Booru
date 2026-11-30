@@ -13,8 +13,9 @@ from __future__ import annotations
 import re
 from urllib.parse import urljoin, urlparse, urlunparse
 
-MAX_EPISODES = 60               # episode pages read for one series at most
 _EPISODE = re.compile(r"^(?:(?:episode|ep|e|seriya|seria|serija|series|серия|эпизод)[-_ ]?)?(\d{1,4})$", re.I)
+_NON_EPISODE_PARENTS = {"embed", "player", "watch", "video", "videos", "film", "movie", "id",
+                        "season", "seasons", "сезон", "сезоны"}
 
 
 def _parts(url: str) -> tuple[str, list[str]]:
@@ -25,6 +26,9 @@ def _parts(url: str) -> tuple[str, list[str]]:
 def episode_number(url: str) -> int | None:
     """The episode an address names in its last part (``…/episode-2/`` → 2), else None."""
     _host, parts = _parts(url)
+    # /video/123 and /season/1 identify a video or season. Their parent is a catalogue.
+    if len(parts) >= 2 and parts[-1].isdigit() and parts[-2].casefold() in _NON_EPISODE_PARENTS:
+        return None
     found = _EPISODE.match(parts[-1]) if parts else None
     return int(found.group(1)) if found else None
 
@@ -40,12 +44,12 @@ def series_url(url: str) -> str:
     return urlunparse((parsed.scheme, parsed.netloc, "/" + "/".join(parts[:-1]) + "/", "", "", ""))
 
 
-def links(soup, page_url: str) -> list[tuple[int, str]]:
+def links(soup, page_url: str, *, series_index: bool = False) -> list[tuple[int, str]]:
     """(number, address) of the episode pages of this page's series, in the order of their numbers."""
     host, own = _parts(page_url)
     if not host or not own:
         return []
-    series = own[:-1] if episode_number(page_url) is not None else own
+    series = own[:-1] if not series_index and episode_number(page_url) is not None else own
     if not series:
         return []
     found: dict[int, str] = {}
@@ -60,7 +64,7 @@ def links(soup, page_url: str) -> list[tuple[int, str]]:
         if number is not None and number not in found:
             parsed = urlparse(address)
             found[number] = urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", parsed.query, ""))
-    return sorted(found.items())[:MAX_EPISODES]
+    return sorted(found.items())
 
 
 def episode_name(title: str, series_title: str, number: int | None) -> str:

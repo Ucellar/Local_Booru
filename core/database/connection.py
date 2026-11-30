@@ -247,7 +247,9 @@ def _sqlite_cache_mb(settings) -> int:
         cache_mb = int((settings or {}).get("sqlite_cache_mb", 40) or 40)
     except Exception:
         cache_mb = 40
-    return max(8, min(512, cache_mb))
+    cache_mb = max(8, min(512, cache_mb))
+    parser_cap = (settings or {}).get("_parser_sqlite_cache_mb")
+    return min(cache_mb, parser_cap) if isinstance(parser_cap, int) and parser_cap > 0 else cache_mb
 
 
 def connect(settings, *, readonly: bool = False):

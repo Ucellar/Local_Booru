@@ -30,6 +30,8 @@ GIVE_UP_AFTER = 2                # pages in a row a site did not answer: it is l
 ATTEMPTS = 2                     # tries of one request (the parser makes 3)
 PAGE_WAIT = 75.0                 # includes a minute's shared host budget before another request
 PREPARE_WAIT = 12.0               # optional profile/engine checks should not delay the tag query
+WINDOW_WAIT = 600.0              # (v5.44.210) the site's window waits this long for the person (its check, a sign-in)
+BROWSER_PAGE_MAX = 8 * 1024 * 1024    # a page of posts asked by the window's browser
 _LOCK = threading.Lock()
 _SEARCHES: "OrderedDict[str, GrabberSearch]" = OrderedDict()
 
@@ -67,7 +69,23 @@ def _chosen_sites(ctx, hosts: list | None) -> list:
         if cls is not None and cls.can_search_tags:
             sites.append(cls(host, cfg, ctx))
     rank = {host: n for n, host in enumerate(_manual_order_hosts(ctx.settings))}
-    return sorted(sites, key=lambda site: ("allthefallen" in site.host, rank.get(site.host, len(rank))))
+    return sorted(sites, key=lambda site: rank.get(site.host, len(rank)))   # the person's order of «Сайты и ключи»
+
+
+def _window_rows(site, data, limit: int) -> list | None:
+    """The posts of a page of ``site``'s search asked by the program window's browser (``Site.browser_posts``), or None
+    — not a list of posts of one page (an error of the site, too many, a post without its number)."""
+    if not isinstance(data, (list, dict)):
+        return None
+    try:
+        rows = site.browser_posts(data)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if isinstance(data, dict) and not rows and not any(key in data for key in ("posts", "post", "@attributes")):
+        return None                       # {"success": false, …} — the site's error, not an empty page
+    if len(rows) > limit or any(type(row.get("id")) is not int or row["id"] <= 0 for row in rows):
+        return None
+    return rows
 
 
 class GrabberSearch:
@@ -109,11 +127,20 @@ class GrabberSearch:
             self.sites = [site for site in build_sites(self.ctx)
                           if site.can_search_tags and (not wanted or site.host in wanted)]
         self.lanes = {s.host: {"label": s.label, "page": 0, "posts": 0, "done": bool(s.disabled_reason),
-                               "error": s.disabled_reason or "", "failures": 0, "prepared": self.single or not interactive}
+                               "error": s.disabled_reason or "", "needs_site_page": False,
+                               "failures": 0, "prepared": self.single or not interactive}
                       for s in self.sites}
         # The same threads for every «Ещё»: the client keeps a session per thread and site.
         self._pool = ThreadPoolExecutor(max_workers=max(1, len(self.sites)), thread_name_prefix="grabber-site")
         self._pending: dict = {}             # host -> (future, worker's private lane state)
+        self._site_page_token = None
+        self._site_page_future = None
+        self._in_window = None               # the host whose window waits for the person
+        # (v5.44.204) hosts whose pictures only the window's browser gets, this search (core/grabber/media.py)
+        self.media_via_browser: set = set()
+        # (v5.44.210) sites whose API answers the program with a check even after the person's pass: their pages are
+        # asked by the window's browser, this search (GrabberSearch._browser_pairs)
+        self.pages_via_browser: set = set()
         self.cards: list = []                # handed out to the page, in order
         self.by_key: dict = {}               # every card met (shown or not)
         self._shown: set = set()
@@ -131,14 +158,32 @@ class GrabberSearch:
     def has_more(self) -> bool:
         return any(not lane["done"] for lane in self.lanes.values())
 
-    def more(self, *, wait: float | None = None) -> dict:
+    def more(self, *, wait: float | None = None, retry_host: str | None = None,
+             retry_settings: dict | None = None) -> dict:
         """The next page of every site that still has posts: {"cards": new cards handed out,
         "updated": shown cards that got another site, "removed": shown cards that now carry a
         blocked tag}. A bounded wait publishes ready lanes while the other sites continue."""
         with self.lock:
             self.used = time.time()
+            sites = self.sites
+            if retry_host is not None:
+                site = self.site(retry_host)
+                if site is None or not site.can_search_tags or not self.lanes[site.host]["error"]:
+                    raise ValueError("У сайта нет ошибки поиска для повтора")
+                if self._pending or self._closed.is_set():
+                    raise ValueError("Дождитесь окончания текущего поиска")
+                if retry_settings is not None:
+                    from core.parser.sites import table_config
+                    row = table_config(retry_settings, site.host)
+                    if not row or not row.get("enabled"):
+                        raise ValueError("Сайт выключен или удалён в настройках")
+                    site.cfg = {**site.cfg, "login": row.get("login"), "api_key": row.get("api_key")}
+                self.http.renew_cookies(site.host)
+                site.enable_again()
+                self.lanes[site.host].update(error="", needs_site_page=False, failures=0, done=False, prepared=False)
+                sites = [site]
             if not self._pending and not self._closed.is_set():
-                for site in self.sites:
+                for site in sites:
                     lane = dict(self.lanes[site.host])
                     if lane["done"]:
                         continue
@@ -147,6 +192,30 @@ class GrabberSearch:
                     self._pending[site.host] = (future, lane)
             futures = tuple(future for future, _lane in self._pending.values())
         return self._collect(futures, wait)
+
+    def open_site_page(self, host: str, tab: str, *, wait: float = .2) -> dict:
+        """(v5.44.210) «Открыть сайт»: the site in a window of the program's browser (``ui/grab_site_session.py``) — the
+        person passes its check there or signs in; then the site's next page is asked of its API again, with the
+        person's key and that window's cookies (:meth:`_through_window`)."""
+        from webui import service
+        with self.lock:
+            site = self.site(host)
+            lane = self.lanes.get(host)
+            if site is None or lane is None or not site.browser_pass_allowed():
+                raise ValueError("Этот сайт граббер не спрашивает с входом браузера (правила сайта для программ)")
+            if self._closed.is_set() or self._pending:
+                raise ValueError("Дождитесь окончания текущего запроса")
+            if service.bridge() is None:
+                raise ValueError("Окно сайта открывается только в окне Local Booru")
+            self.used = time.time()
+            work = dict(lane, done=False)
+            token = self._site_page_token = object()
+            future = self._pool.submit(self._page, site, work, tab, token)
+            self._site_page_future = future
+            self._in_window = host
+            future.add_done_callback(self._clean_if_closed)
+            self._pending[host] = (future, work)
+        return self._collect((future,), wait)
 
     def progress(self, *, wait: float = 0.0) -> dict:
         """Publish replies from the current batch; the next batch needs a separate request."""
@@ -168,6 +237,9 @@ class GrabberSearch:
                 if future not in futures or not future.done():
                     continue
                 del self._pending[host]
+                if future is self._site_page_future:     # the window's question is over: it waits no more
+                    self._site_page_future = self._site_page_token = None
+                    self._in_window = None
                 try:
                     pages.append(future.result())
                 except Exception as exc:
@@ -216,8 +288,8 @@ class GrabberSearch:
                 out["updated"].append(card)
         return out
 
-    def _page(self, site, lane: dict) -> list:
-        from core.parser.sites import SiteUnavailable
+    def _page(self, site, lane: dict, window_tab: str | None = None, token=None) -> list:
+        from core.parser.sites.base import BrowserVerificationRequired, SiteUnavailable
         from core.redaction import sanitize_text
         try:
             if not lane["prepared"]:
@@ -226,13 +298,23 @@ class GrabberSearch:
                 lane["prepared"] = True
                 if site.disabled_reason:
                     raise SiteUnavailable(site.disabled_reason, transient=False)
-            with self.http.page_wait():
-                pairs = self._ask(site, lane["page"])
+            if window_tab is not None:
+                pairs = self._through_window(site, lane["page"], window_tab, token)
+            elif site.host in self.pages_via_browser:
+                pairs = self._browser_pairs(site, lane["page"])
+            else:
+                with self.http.page_wait():
+                    pairs = self._ask(site, lane["page"])
         except Cancelled:
             self._failed(lane, "не ответил вовремя")
             return []
         except SiteUnavailable as exc:
-            if site.disabled_reason or not exc.transient:      # a key, Cloudflare, a refusal: for good
+            if isinstance(exc, BrowserVerificationRequired) and site.browser_pass_allowed():
+                lane["needs_site_page"] = True
+                lane["error"] = (f"{site.label} просит пройти проверку в браузере — «Открыть сайт»: пройдите её "
+                                 "в окне сайта (или войдите), граббер продолжит с вашим ключом и входом")
+                lane["done"] = True
+            elif site.disabled_reason or not exc.transient:    # a key, Cloudflare, a refusal: for good
                 lane["error"] = sanitize_text(site.disabled_reason or str(exc))
                 lane["done"] = True
             else:
@@ -245,6 +327,8 @@ class GrabberSearch:
             lane["error"] = sanitize_text(f"{type(exc).__name__}: {exc}")
             lane["done"] = True
             return []
+        lane["needs_site_page"] = False
+        lane["done"] = False
         lane["error"] = ""
         lane["failures"] = 0
         lane["page"] += 1
@@ -259,6 +343,109 @@ class GrabberSearch:
                 self._note(f"{site.host}: пост {getattr(post, 'post_id', '?')} пропущен: {exc}")
         return out
 
+    def _through_window(self, site, page: int, tab: str, token) -> list:
+        """(v5.44.210) A site that asked for a browser's check: its window (``ui/grab_site_session.py``) — the person
+        passes the check there or signs in; the site's cookies of that window go with the program's requests to it from
+        now on (:meth:`_use_pass`), and the page is asked of the site's API again — with the person's key.  When the
+        API still answers the program with the check (Cloudflare looks at more than cookies), the page of the API is
+        asked by the window's browser itself (:meth:`_browser_page`) — with the key too."""
+        from core.parser.sites.base import BrowserVerificationRequired
+        passed = self._window_pass(site, tab, token)
+        self._use_pass(site, passed)
+        try:
+            with self.http.page_wait():
+                return self._ask(site, page)
+        except BrowserVerificationRequired:
+            rows = self._browser_page(site, page)
+        self.pages_via_browser.add(site.host)
+        return [(post, row) for row in rows if (post := site.parse(row)) is not None]
+
+    def _browser_pairs(self, site, page: int) -> list:
+        """The next page of a site whose API lets in only the window's browser (:meth:`_through_window`); refused
+        (the pass expired) — the site asks for its check again, its window is offered again."""
+        from core.parser.sites.base import BrowserVerificationRequired, SiteUnavailable
+        try:
+            rows = self._browser_page(site, page)
+        except SiteUnavailable as exc:
+            self.pages_via_browser.discard(site.host)
+            raise BrowserVerificationRequired(str(exc), transient=False) from exc
+        return [(post, row) for row in rows if (post := site.parse(row)) is not None]
+
+    def _window_pass(self, site, tab: str, token) -> dict:
+        """The site's window asked for its pass: {"cookies": the site's, "agent": the browser's, "url"}."""
+        from core.parser.sites.base import SiteUnavailable
+        from webui import service
+        box: dict = {}
+        status = service.call_window(
+            "grab_site_window", {"box": box, "tab": tab, "search_id": self.id, "host": site.host, "origin": site.root,
+                                 "start": site.browser_page_path(self.query), "login": site.login_page(),
+                                 "label": site.label, "still_check": site.browser_check, "wait": WINDOW_WAIT,
+                                 "stopped": lambda: self._closed.is_set() or self._site_page_token is not token},
+            wait=4, finish_wait=WINDOW_WAIT + 15)
+        if self._closed.is_set():
+            raise Cancelled()
+        if status != "done" or not isinstance(box.get("cookies"), list):
+            raise SiteUnavailable(box.get("error") or f"Окно {site.label} не ответило", transient=False)
+        return box
+
+    def _use_pass(self, site, passed: dict) -> None:
+        """What the window got from the site goes with the program's requests to it: its cookies — with those kept for
+        the site before (a sign-in given by the person's own browser stays) — and the browser's User-Agent (a check ties
+        its pass to it), kept by ``core.domain_credentials`` for the site's host as a browser's sign-in is kept."""
+        import sqlite3
+        from core import site_browser
+        from core.domain_credentials import load_domain_cookie_record, store_domain_credentials
+
+        def key(cookie: dict) -> tuple:
+            return str(cookie.get("domain") or "").lower().lstrip("."), cookie.get("path") or "/", cookie.get("name")
+        cookies = site.window_cookies([c for c in passed.get("cookies") or [] if isinstance(c, dict)])
+        if cookies:
+            try:
+                before = load_domain_cookie_record(self.settings, site.host) or {}
+                merged = {key(c): c for c in before.get("cookies") or [] if isinstance(c, dict)}
+                merged.update({key(c): c for c in cookies})
+                store_domain_credentials(self.settings, domain=site.host, cookies=list(merged.values()),
+                                         user_agent=str(passed.get("agent") or before.get("user_agent") or ""))
+            except ValueError as exc:        # none the program can use (expired, another site's)
+                self._note(f"{site.label}: вход окна сайта не сохранён ({exc})")
+            except (sqlite3.Error, OSError) as exc:
+                self._note(f"{site.label}: вход окна сайта не сохранён ({type(exc).__name__})")
+        self.http.renew_cookies(site.host)
+        site.enable_again()
+        site_browser.use_window_for([site.host])
+
+    def _browser_page(self, site, page: int) -> list:
+        """The page of the site's API asked by the program window's browser (its cookies, its connection — the pass the
+        person got in the site's window) with the person's key (``Site.browser_auth_header`` or in the address); a
+        site whose search has no such page (``Site.browser_search_path``) — said in words."""
+        import json
+        from core import site_browser
+        from core.parser.sites.base import SiteUnavailable
+        limit = min(site.tag_page_max, self.per_site)
+        path = site.browser_search_path(self.query, page, limit)
+        if path is None:
+            raise SiteUnavailable(f"{site.label} всё ещё не пускает программу после проверки — нажмите «Открыть сайт» "
+                                  "ещё раз или обновите вход через расширение Companion", transient=False)
+        url, referer = site.root + path, site.root + "/"
+        headers = site.browser_auth_header()
+        try:
+            status, data, _ctype = site_browser.fetch_bytes(url, referer, BROWSER_PAGE_MAX, headers=headers)
+            if headers and status in (401, 403):     # e.g. the person's sign-in cookie with the key: without the key
+                status, data, _ctype = site_browser.fetch_bytes(url, referer, BROWSER_PAGE_MAX)
+        except site_browser.BrowserError as exc:
+            raise SiteUnavailable(f"{site.label}: {exc}", transient=False) from exc
+        if not 200 <= status < 300:
+            raise SiteUnavailable(f"{site.label} не отдал страницу поиска и браузеру окна (HTTP {status or '—'})",
+                                  transient=False)
+        try:
+            rows = _window_rows(site, json.loads(data.decode("utf-8")), limit)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            rows = None
+        if rows is None:
+            raise SiteUnavailable(f"{site.label} ответил браузеру окна не списком постов — пройдите проверку в окне "
+                                  "сайта ещё раз", transient=False)
+        return rows
+
     def _ask(self, site, page: int) -> list:
         """A page of the site's tag search; for a link on a site without one (rule34.us) — its post's page, or the
         post the site finds by the file's MD5."""
@@ -266,7 +453,7 @@ class GrabberSearch:
             from core.grabber.link import raw_of
             post = None
             if not page and self.query.startswith("id:"):
-                post = site.fetch_post(self.query[3:])
+                return site.fetch_link_posts(self.query[3:])
             elif not page and self.query.startswith("md5:"):     # a file's address: the site's own MD5 lookup
                 post = site.search_md5(self.query[4:])
             return [(post, raw_of(post))] if post is not None else []
@@ -344,17 +531,24 @@ class GrabberSearch:
             self._shown &= keep
 
     def state(self) -> dict:
+        from webui import service
         with self.lock:
             return {"id": self.id, "query": self.query, "more": self.has_more and not self._pending,
                     "shown": len(self.cards), "link": self.single,
                     "skipped": dict(self.skipped), "pending": [self.lanes[host]["label"] for host in self._pending],
                     "sites": {host: {**{k: lane[k] for k in ("label", "posts", "done", "error")},
-                                     "pending": host in self._pending} for host, lane in self.lanes.items()}}
+                                     "can_open_in_app": lane["needs_site_page"] and service.bridge() is not None,
+                                     "in_window": host == self._in_window and host in self._pending,
+                                     "pending": host in self._pending,
+                                     "can_retry": bool(lane["error"] and self.site(host).can_search_tags)} for host, lane in self.lanes.items()}}
 
     def close(self) -> None:
         with self.lock:
             self._closed.set()
             self._pending.clear()
+            self._site_page_future = None
+            self._site_page_token = None
+            self._in_window = None
             self._pool.shutdown(wait=False, cancel_futures=True)
         self.http.close_all()
 

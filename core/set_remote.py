@@ -699,16 +699,18 @@ def group(settings: dict, key: str):
     """The parts an address's ``f=…`` names: a сборка's (``set-N``; kept as it was found — the page asks about one of
     its parts), or a family's of v5.30 (``site:parent``)."""
     set_id = parse_parts_key(key)
+    with _LOCK:
+        found = _FAMILIES.get(str(key))
+        if found is not None and time.time() - found.asked <= FAMILY_TTL:
+            _FAMILIES.move_to_end(str(key))
+        else:
+            found = None
+    if found is not None:
+        if isinstance(found, Family):
+            return family(settings, found.site, found.parent, children_only=found.children_only)
+        found.load()
+        return found
     if set_id is not None:
-        with _LOCK:
-            found = _FAMILIES.get(str(key))
-            if found is not None and time.time() - found.asked <= FAMILY_TTL:
-                _FAMILIES.move_to_end(str(key))
-            else:
-                found = None
-        if found is not None:
-            found.load()
-            return found
         return parts(settings, set_id)
     parsed = parse_key(key)
     if parsed is None:
@@ -733,15 +735,20 @@ def places(members: list, post_ids: dict, missing: list, fam) -> list:
     return out
 
 
-def import_item(card: dict) -> dict:
+def original_entry(card: dict) -> dict | None:
+    return next((entry for entry in card["entries"] if entry.get("original")), None)
+
+
+def import_item(card: dict) -> dict | None:
     """The post as the browser extension hands it to the program (``BrowserImportManager.submit``)."""
-    entry = next((e for e in card["entries"] if e.get("original")), card["entries"][0])
+    entry = original_entry(card)
+    if entry is None:
+        return None
     groups = entry.get("groups") or {}
     if not any(groups.values()):
         groups = {"general": list(entry.get("tags") or [])}
-    urls = [u for u in (entry.get("original"), entry.get("sample")) if u]
     return {"site": entry["site"], "post_id": str(entry["post_id"]), "post_url": entry.get("url") or "",
-            "media_urls": list(dict.fromkeys(urls)), "md5": card.get("md5") or entry.get("md5") or "",
+            "media_urls": [entry["original"]], "md5": card.get("md5") or entry.get("md5") or "",
             "groups": groups, "width": int(entry.get("width") or 0), "height": int(entry.get("height") or 0),
-            "format": str(entry.get("ext") or ""), "is_post_page": True, "identity_v": 2,
+            "format": str(entry.get("ext") or ""), "is_post_page": True, "identity_v": 2, "require_original": True,
             "page_title": f"{entry.get('label') or entry['site']} #{entry['post_id']}"}

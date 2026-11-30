@@ -93,7 +93,7 @@ import threading
 import time
 import unicodedata
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import unquote, urlparse
 
 # the program's gates: what a site says of a title is handed to them (``core/gates.py``)
@@ -283,6 +283,10 @@ class Missing(SourceError):
     """(v5.44.62) The site has no such thing (it answered 404): a title another site's search led to that is gone."""
 
 
+class ChapterMissing(Missing):
+    """The chapter itself is gone. An individual image may still recover on retry."""
+
+
 class Refused(SourceError):
     """(v5.44.72) The site would not give it (401, 403, 451) — not a check for robots."""
 
@@ -470,11 +474,13 @@ class Picture:
     fallbacks: list = field(default_factory=list)     # (v5.44.82) the same picture on the site's other servers
     source: str = ""                  # a viewer page resolved lazily by this source, only when this picture is used
     direct_only: bool = False          # a source that reads public HTTP only never asks the window's browser
+    reload: str = ""                   # (v5.44.226) a viewer page of the same picture on another of the site's servers
+                                       # (the site's own «Reload broken image»): resolved once when these servers fail
 
 
 def fetch_picture(net: "Net", pic: Picture, *, what: str, headers: dict) -> tuple:
     """(v5.44.82) A chapter's picture: from its address, else from the site's other servers (MangaLib's — as the
-    friend's reader Yomi does: «Перебирает зеркала картинок»).  (data, type) — or the first server's :class:`SourceError`.
+    friend's reader Yomi does: «Перебирает зеркала картинок»).  (data, type) — or a :class:`SourceError` (prefer a temporary error when a mirror may recover).
     (v5.44.95) A server that is not the last one is asked once and shortly (:data:`MIRROR_TIMEOUT`: Хентай-тян's hung
     40 s three times for every picture); the picture hosts of a site of mirrors (:func:`picture_links`) — the one that
     gave a picture last first.  (v5.44.134) A server that refused a picture (401/403/451) or did not answer while
@@ -482,12 +488,30 @@ def fetch_picture(net: "Net", pic: Picture, *, what: str, headers: dict) -> tupl
     «main» refuses the program's every picture (403 of DDoS-Guard), its «secondary» gives them — asked from the owner's
     computer 8.11.2026, his journal had a line for every picture; a picture missing on a server (404) says nothing of
     the server."""
+    source = None
     if pic.source:
         source = by_name(pic.source)
         if source is None:
             raise SourceError("Источник страницы больше не поддерживается")
         pic = source.resolve_picture(net, pic)
-    first = None
+    try:
+        return _from_servers(net, pic, what=what, headers=headers)
+    except (Closed, Withheld):
+        raise
+    except SourceError:
+        # (v5.44.226) the picture's servers gave nothing: the site's own «Reload broken image» — the same picture from
+        # another server, once.  E-Hentai's page names one Hentai@Home server for its picture, and names it again:
+        # the owner's journal 28.11.2026 — one picture asked from a server that was gone every 40 s for 20 minutes
+        if source is None or not pic.reload:
+            raise
+        _LOG.info("%s: the picture asked from another server (%s did not give it)", what, urlparse(pic.url).netloc)
+        other = source.resolve_picture(net, Picture(url=pic.reload, source=source.name))
+        return _from_servers(net, replace(other, reload=""), what=what, headers=headers)
+
+
+def _from_servers(net: "Net", pic: Picture, *, what: str, headers: dict) -> tuple:
+    """(data, type) of a resolved picture: from its address, else from the site's other servers (``fetch_picture``)."""
+    errors: list[SourceError] = []
     host = (urlparse(str(pic.url or "")).hostname or "").lower()
     links = list(dict.fromkeys(link for one in [pic.url, *pic.fallbacks] for link in picture_links(one)))
     if len(links) > 1:
@@ -504,7 +528,6 @@ def fetch_picture(net: "Net", pic: Picture, *, what: str, headers: dict) -> tupl
             got = fetch(link, paced=False, limit=PICTURE_LIMIT, what=what, headers=headers,
                             **({} if last else {"timeout": MIRROR_TIMEOUT, "tries": 1}))
             if stand_in(got[0]):                         # (v5.44.136) not a picture: the site's answer to programs
-                withhold(host, what)
                 raise Withheld(WITHHELD.format(site=what))
             gave_picture(link)
             _rest(failed, what)
@@ -512,17 +535,23 @@ def fetch_picture(net: "Net", pic: Picture, *, what: str, headers: dict) -> tupl
         except Closed:
             raise
         except SourceError as exc:
-            first = first or exc
+            errors.append(exc)
             if not isinstance(exc, Missing):
                 failed.append((urlparse(link).netloc.lower(), exc))
             _LOG.info("%s: a picture not given by %s: %s", what, urlparse(link).netloc, exc)
-    raise first or SourceError(f"{what}: картинка не пришла")
+    if errors and all(isinstance(exc, Withheld) for exc in errors):
+        withhold(host, what)
+    if errors:
+        raise next((exc for exc in errors if transient(exc)), errors[0])
+    raise SourceError(f"{what}: картинка не пришла")
 
 
 # (v5.44.136) a site whose picture server gives the program a stand-in instead of every picture (:class:`Withheld`)
 WITHHELD = ("{site} не отдаёт программе картинки: вместо страницы его сервер присылает ссылку на чужую картинку — "
             "это его защита от программ, её программа не обходит. Главу можно взять только с другого сайта")
-WITHHELD_FOR = 6 * 3600            # seconds such a site's chapters are asked of another site first (``withheld``)
+CHAPTER_ACCESS_PAUSED = ("ReadManga временно пропускается: сервер подменил картинки. "
+                         "Главу можно попробовать скачать с другого сайта")
+WITHHELD_FOR = 6 * 3600            # how long the observed response affects source selection (``withheld``)
 STAND_IN_MAX = 2048                # bytes: a stand-in is a bare link, a picture is never that short
 _WITHHELD: dict = {}               # a site's label → until when (``time.monotonic``)
 _WITHHELD_LOCK = threading.Lock()
@@ -541,15 +570,19 @@ def stand_in(data: bytes) -> bool:
 
 
 def withhold(host: str, what: str) -> None:
-    """The site ``what`` gave a stand-in instead of a picture: said once while it lasts; its chapters are asked of
-    another site first (``manhwa_run._attempt``) :data:`WITHHELD_FOR` seconds."""
+    """Remember media substitution for :data:`WITHHELD_FOR` seconds and log the first observation."""
     now = time.monotonic()
     with _WITHHELD_LOCK:
         new = _WITHHELD.get(what, 0.0) <= now
         _WITHHELD[what] = now + WITHHELD_FOR
     if new:
-        _LOG.info("%s: its picture server (%s) gives the program a stand-in instead of the pictures — its chapters are "
-                  "taken from another site first for %d h", what, host, WITHHELD_FOR // 3600)
+        _LOG.info("%s: media server (%s) returned replacement links; source selection affected for %d h",
+                  what, host, WITHHELD_FOR // 3600)
+
+
+def chapter_access_paused(source) -> bool:
+    """ReadManga's media server returned stand-ins for all available image URLs."""
+    return getattr(source, "name", "") == "readmanga" and withheld(source.label)
 
 
 def withheld(what: str) -> bool:
@@ -731,6 +764,8 @@ class Net:
                 if host in _PROXIED and _system_proxy(f"https://{host}/"):
                     session.trust_env = True                 # (v5.44.85) it did not open straight in this run
                     session.lb_route = "system"
+                from core.booru_route import install_live
+                install_live(session)
                 for c in signed_cookies(host):               # (v5.44.78) the owner's sign-in on this site
                     session.cookies.set(str(c["name"]), str(c.get("value") or ""), domain=str(c.get("domain") or host),
                                         path=str(c.get("path") or "/"))
@@ -1273,7 +1308,7 @@ _TO_LATIN = str.maketrans({"А": "A", "В": "B", "Е": "E", "К": "K", "М": "M"
 _KINDS = {"манхва": "manhwa", "маньхуа": "manhua", "манга": "manga", "oel-манга": "manga", "комикс": "comic",
           "западный комикс": "comic", "комикс западный": "comic", "рукомикс": "rucomic", "руманга": "rucomic",
           "индонезийский комикс": "indo"}
-SEARCHES = 3                 # names a site's search is asked by: the main one and two in Latin letters
+SEARCHES = 4                 # main name, a local alias and up to two names in Latin letters
 LOOKS = 3                    # titles of its answers asked for
 
 
@@ -1322,14 +1357,18 @@ def _latin(name: str) -> str:
 
 
 def queries_of(title: "TitleRef") -> list:
-    """What another site's search is asked: the title's main name, then its names in Latin letters (a site may know
-    it by another English name: Remanga's «Huashan reborn» is «Return of the Mount Hua Sect» elsewhere)."""
+    """Search the main name and distinct aliases, including alternate local translations."""
     out = [title.title.strip()] if title.title.strip() else []
-    for name in title.alt_titles:
-        latin = _latin(name)
-        if latin and latin.casefold() not in {x.casefold() for x in out}:
-            out.append(latin)
-    return out[:SEARCHES]
+    used = {name_key(name) for name in out}
+    latin_names, other_names = [], []
+    for alias in title.alt_titles:
+        latin = _latin(alias)
+        name = latin or str(alias or "").strip()
+        key = name_key(name)
+        if key and key not in used:
+            (latin_names if latin else other_names).append(name)
+            used.add(key)
+    return [*out, *other_names[:1], *latin_names, *other_names[1:]][:SEARCHES]
 
 
 def find_same(net: "Net", source: "Source", title: "TitleRef") -> "TitleRef | None":

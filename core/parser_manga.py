@@ -39,7 +39,7 @@ manga (13 folders are the parts of one).
   searches or paused while the files and the names confirmed nothing — **«not a manga» for now** (how «later»,
   ``sauce_at``): its pages are parsed as any «not a manga», and the background asks SauceNAO when it may (its step
   «pictures» alone): a manga then — copied as any, and the cards the parser made of its pages go to the trash
-  («перенесено в мангу», :func:`trash_cards`); nothing — «not a manga» for good.  The sites' searches of the hour
+  («перенесено в мангу», :func:`_clean_gallery_cards`); nothing — «not a manga» for good.  The sites' searches of the hour
   spent — a run goes on with that folder when the hour lets it (the others first), the background — later.
 * **SauceNAO's searches** — one count with «Из архива» (``manga_pictures``: ``manga_archive_pictures_per_day``, 40 a
   day); the parser's governor of the day (``saucenao_quota``) and the pause (``service_state``) are the same; the key only
@@ -215,6 +215,9 @@ class Store:
                 if item.get("cand") != made or "sizes" not in item:      # its size — by the names, once a change
                     item["sizes"] = {w.key: size_words(w) for w in cand.works}
                     item["pages"] = sum(len(MD.pages_of(p)) for w in cand.works for p in w.parts if not p.archive)
+                if cand.is_set or any(len(w.parts) > 1 for w in cand.works):
+                    if item.get("cand") != made or "notes" not in item:
+                        item["notes"] = notes_of(cand)
                 item["cand"] = made
                 item["seen"] = now
                 if cand.refused and item.get("hand") != MANGA:
@@ -969,7 +972,8 @@ def check_work(asker: Asker, cand: "MD.Candidate", work: "MD.Work", *, steps: tu
     if previous_hits and not memo.get("eh_resumed"):
         from core import parser_gallery_sources as PG
         memo["eh_resumed"] = True
-        found, _titles, _names = PG.by_hits(asker, work, listed, previous_hits, said=str(previous.get("eh_said") or ""))
+        found, _titles, _names = PG.by_hits(asker, work, listed, previous_hits, said=str(previous.get("eh_said") or ""),
+                                           progress=previous.get("eh_progress"))
         if found is not None:
             if found.state == WAIT:
                 found.late["eh_path"] = str(previous.get("eh_path") or "")
@@ -1526,20 +1530,40 @@ def place(settings: dict, asker: Asker, cand: "MD.Candidate", work: "MD.Work", r
 def _clean_gallery_cards(settings: dict, work: "MD.Work", rec: dict, name: str, guard: _WorkGuard, say) -> None:
     """Clean up cards only when the parser cannot still write other pages of this folder."""
     from core.parser import jobs
-    owner = f"уборка карточек манги ({threading.get_ident()})"
-    if not jobs.claim(owner):
+    if jobs.is_running() or guard.stopped():
         return
     try:
-        with STORE._lock:
-            if guard.stopped():
-                return
-            trashed = trash_cards(settings, work, name)
-            values = {"cards_to_trash": False, "cards_trashed": trashed}
+        paths = [str(p) for part in work.parts if not part.archive for _n, p in MD.pages_of(part, strict=True)]
+    except OSError as exc:
+        _LOG.warning("parser manga: cannot list pages of %s: %s", name, exc)
+        return
+    owner = f"{jobs.MANGA_CLEANUP_OWNER} ({threading.get_ident()})"
+    with STORE._lock:
+        if guard.stopped() or not jobs.claim(owner):
+            return
+        try:
+            from core.comic_manga import REASON
+            from core.library_lifecycle import move_to_trash
+            rows = _trash_rows(settings, paths)
+            trashed = int(rec.get("cards_trashed") or 0)
+            complete = True
+            for offset in range(0, len(rows), 32):
+                if jobs.run_waiting() or guard.stopped():
+                    complete = False
+                    break
+                result = move_to_trash(settings, rows[offset:offset + 32], reason=REASON, tag_or_source=name[:200])
+                trashed += int(result.get("trashed_records") or 0)
+                if result.get("error") or result.get("errors") or result.get("changed_meanwhile"):
+                    complete = False
+                    break
+            values = {"cards_to_trash": not complete, "cards_trashed": trashed}
             if not guard.put(values):
                 return
             rec.update(values)
-    finally:
-        jobs.release(owner)
+            if not complete:
+                return
+        finally:
+            jobs.release(owner)
     if rec.get("how") == "saucenao":
         say(line("МАНГА", f"«{work.name}» — SauceNAO подтвердил позже → в «Мангу»" + (
             f"; {plural(trashed, PICTURES)} из галереи — в корзину (можно вернуть)" if trashed else "")))
@@ -1592,49 +1616,17 @@ def linked_values(settings: dict, work: "MD.Work", folder: Path, rec: dict, *, s
     return values
 
 
-def trash_cards(settings: dict, work: "MD.Work", name: str) -> int:
-    """The gallery's cards the parser made of a manga's pages (``source_originals``) — to the trash as a comic's are
-    («перенесено в мангу»: «Вернуть» brings each back); never a card of a сборка the person made or changed, never a
-    file of the parser's folder (the cards' own copies in the library go).  How many went."""
-    paths = [str(Path(p)) for part in work.parts if not part.archive for _n, p in MD.pages_of(part)]
-    return trash_paths(settings, paths, name)
-
-
 def trash_paths(settings: dict, paths: list, name: str, *, brak_only: bool = False) -> int:
-    """:func:`trash_cards` of the files ``paths`` (the parser's own: the cards made of them go, the files stay);
+    """:func:`_clean_gallery_cards` of the files ``paths`` (the parser's own: the cards made of them go, the files stay);
     (v5.44.164) ``brak_only`` — only a card still in Брак (``core/parser_loose.py``: a loose picture a site found
     since is a card of the gallery with its tags — it stays).  How many went."""
     from core import comic_manga as CM
-    from core.database.connection import db
     from core.library_lifecycle import move_to_trash
-    paths = [str(p) for p in paths if p]
-    if not paths:
-        return 0
-    rows: list = []
     try:
-        with db(settings, readonly=True) as con:
-            mine = {int(r[0]) for r in con.execute(
-                "SELECT m.image_id FROM card_set_members m JOIN card_sets s ON s.set_id=m.set_id "
-                "WHERE s.kind='manual' OR s.locked=1")}
-            ids: set = set()
-            for start in range(0, len(paths), 500):
-                part = paths[start:start + 500]
-                marks = ",".join("?" * len(part))
-                ids |= {int(r[0]) for r in con.execute(
-                    f"SELECT image_id FROM source_originals WHERE original_path IN ({marks}) AND image_id > 0", part)}
-            wanted = sorted(ids - mine)
-            only = " AND +bucket='no_match'" if brak_only else ""
-            for start in range(0, len(wanted), 800):
-                part = wanted[start:start + 800]
-                marks = ",".join("?" * len(part))
-                rows += [dict(r) for r in con.execute(
-                    f"SELECT * FROM images WHERE id IN ({marks}) AND deleted=0{only}", part)]
-    except Exception as exc:  # noqa: BLE001 - the base busy: the cards stay (the person may trash them)
+        rows = _trash_rows(settings, paths, brak_only=brak_only)
+    except Exception as exc:
         _LOG.warning("parser manga: the cards of %s not read: %s", name, exc)
         return 0
-    root = str((settings or {}).get("root") or "").strip()
-    if root:                                            # (the parser's own files are never moved)
-        rows = [r for r in rows if not MD._under(Path(str(r.get("path") or "")).parent, {MD._norm(root)})]
     if not rows:
         return 0
     result = move_to_trash(settings, rows, reason=CM.REASON, tag_or_source=str(name)[:200])
@@ -1642,6 +1634,35 @@ def trash_paths(settings: dict, paths: list, name: str, *, brak_only: bool = Fal
         _LOG.warning("parser manga: the cards of %s not trashed: %s", name, result["error"])
         return 0
     return int(result.get("trashed_records") or 0)
+
+
+def _trash_rows(settings: dict, paths: list, *, brak_only: bool = False) -> list:
+    from core.database.connection import db
+    paths = [str(p) for p in paths if p]
+    if not paths:
+        return []
+    rows: list = []
+    with db(settings, readonly=True) as con:
+        mine = {int(r[0]) for r in con.execute(
+            "SELECT m.image_id FROM card_set_members m JOIN card_sets s ON s.set_id=m.set_id "
+            "WHERE s.kind='manual' OR s.locked=1")}
+        ids: set = set()
+        for start in range(0, len(paths), 500):
+            part = paths[start:start + 500]
+            marks = ",".join("?" * len(part))
+            ids |= {int(r[0]) for r in con.execute(
+                f"SELECT image_id FROM source_originals WHERE original_path IN ({marks}) AND image_id > 0", part)}
+        wanted = sorted(ids - mine)
+        only = " AND +bucket='no_match'" if brak_only else ""
+        for start in range(0, len(wanted), 800):
+            part = wanted[start:start + 800]
+            marks = ",".join("?" * len(part))
+            rows += [dict(r) for r in con.execute(
+                f"SELECT * FROM images WHERE id IN ({marks}) AND deleted=0{only}", part)]
+    root = str((settings or {}).get("root") or "").strip()
+    if root:                                            # (the parser's own files are never moved)
+        rows = [r for r in rows if not MD._under(Path(str(r.get("path") or "")).parent, {MD._norm(root)})]
+    return rows
 
 
 # ── the run of the parser ──────────────────────────────────────────────────────────────────────────────────────────
@@ -1719,7 +1740,7 @@ class RunWatch:
         return self._stop.is_set() or bool(self._runner_stopped())
 
     def start(self, engine, http, runner_stopped=None) -> None:
-        if not self.candidate_keys:
+        if not enabled(self.settings) or not str(self.settings.get("root") or "").strip():
             return
         self._runner_stopped = runner_stopped or (lambda: False)
         if self.todo or self.places:
@@ -1813,9 +1834,24 @@ class RunWatch:
                         _ROUND.release()
                     break
             self._deciding.clear()
-        # Once the initial checks finish, pending retries can progress while the booru lanes drain.
+        # A six-hour folder scan can discover further titles while a reverse queue is still running.
+        initial_keys = self.candidate_keys.copy()
+        next_scan = 0.0
         while not self.stopped():
             try:
+                if time.monotonic() >= next_scan:
+                    discovered = [c for c in MD.STORE.candidates(str(self.root))
+                                  if c.key not in initial_keys and not _in_libraries(self.settings, c)
+                                  and Path(c.path).exists()]
+                    extra_keys = {c.key for c in discovered}
+                    new = [c for c in discovered if c.key not in self.candidate_keys]
+                    if new:
+                        STORE.register(str(self.root), new)
+                    self.candidate_keys = initial_keys | extra_keys
+                    next_scan = time.monotonic() + 300
+                if not self.candidate_keys:
+                    self._stop.wait(20.0)
+                    continue
                 asker = run_asker(self.settings, engine, http, self.stopped)
                 background_round(self.settings, stop_check=self.stopped, say=self.log, active_asker=asker,
                                  candidate_keys=self.candidate_keys)
@@ -1942,11 +1978,11 @@ class RunWatch:
                                         "когда в галерее будет две картинки и больше"))
 
 
-def notes_of(cand: "MD.Candidate") -> list:
+def notes_of(cand: "MD.Candidate", *, inspect_pages: bool = True) -> list:
     """What the names of a candidate's folders were taken for (the journal's words, once a run)."""
     out = []
     example = ""
-    for work in cand.works:
+    for work in cand.works if inspect_pages else ():
         for part in work.parts[:1]:
             for _n, path in MD.pages_of(part)[:1]:
                 if MD.vk_name(Path(path).stem):
@@ -1969,12 +2005,24 @@ def notes_of(cand: "MD.Candidate") -> list:
     return out
 
 
+def _other_media_run(settings: dict):
+    """A media run on a retry/import directory leaves the configured source folder to the background duty."""
+    from core.parser import jobs
+    job = jobs.current()
+    if not job or job.status != "running" or job.owner != jobs.owner():
+        return None
+    root = str(getattr(job._runner, "settings", {}).get("root") or "")
+    return job if root and MD._norm(root) != MD._norm(settings.get("root") or "") else None
+
+
 def run_handles(settings: dict, key: str = "") -> bool:
     """Whether the current parser has a live folder queue for this root (and, optionally, this row)."""
     from core.parser import jobs
     job = jobs.current()
     if job is None or job.status not in {"running", "paused"}:
         return False
+    if enabled(settings) and not key.startswith(LOOSE) and _other_media_run(settings):
+        return True
     watch = getattr(job._runner, "_manga", None)
     return bool(watch and watch._thread and watch._thread.is_alive() and not watch.stopped()
                 and MD._norm(watch.root) == MD._norm(settings.get("root") or "")
@@ -2017,6 +2065,8 @@ def for_run(settings: dict, root: Path, files: list, libraries: tuple = (), *, l
             else:
                 watch.before[work.key] = rec
                 watch.todo.append((cand, work))
+    watch.todo.sort(key=lambda pair: float(watch.before[pair[1].key].get("later_at")
+                                           or items[pair[0].key].get("at") or 0))
     handed: set = set()                                 # (cand key, work key) «not a manga» whose pages go in now
     for path in files:
         hit = routes.get(path)
@@ -2089,24 +2139,29 @@ def _due(items: dict, now: float) -> tuple:
                                                                   rec.get("hand") == NOT):
                     # (v5.44.169) what the owner asked for goes first: his link, then his «Перепроверить»; the
                     # folders the program looks at again by itself — a list of their own (after everything new)
+                    eligible = float(mark.get("later_at") or mark.get("at") or 0)
                     if mark.get("auto") and not mark.get("link"):
-                        auto.append((cand, work))
+                        auto.append((eligible, cand, work))
+                    elif mark.get("later_at"):
+                        check.append((eligible, cand, work))   # a retry takes its turn alongside untouched folders
                     else:
-                        again.append((0 if mark.get("link") else 1, len(again), cand, work))
+                        again.append((0 if mark.get("link") else 1, eligible, cand, work))
                 continue
             if state == MANGA:
                 if not rec.get("copied") and copy_due(rec, now):
                     places.append((cand, work))
             elif state == WAIT:
                 if float(rec.get("later_at") or 0) <= now:
-                    check.append((cand, work))
+                    check.append((float(rec.get("later_at") or 0), cand, work))
             elif state == NOT:
                 if rec.get("how") == "later" and float(rec.get("sauce_at") or 0) <= now:
                     later.append((cand, work))
             else:
-                check.append((cand, work))
+                check.append((float(item.get("at") or 0), cand, work))
+    # A retry becomes eligible anew after each attempt. Older untouched folders retain their turn.
+    check = [(cand, work) for _, cand, work in sorted(check, key=lambda row: row[0])]
     return (check, places, later, [(cand, work) for _first, _n, cand, work in sorted(again, key=lambda x: x[:2])],
-            auto)
+            [(cand, work) for _, cand, work in sorted(auto, key=lambda row: row[0])])
 
 
 FILLS_A_ROUND = 3               # (v5.44.170) copies of galleries whose missing pages are asked for a round at most
@@ -2231,47 +2286,49 @@ def background_round(settings: dict, *, stop_check=None, seconds: float = ROUND_
     root = str(settings.get("root") or "").strip()
     if not enabled(settings) or not root or not Path(root).is_dir():
         return out
+    other_job = None
     if active_asker is None and parser_jobs.is_running():
-        out["busy"] = True
-        return out
+        other_job = _other_media_run(settings)
+        if other_job is None:
+            out["busy"] = True
+            return out
     if not _ROUND.acquire(blocking=False):
         out["busy"] = True
         return out
     try:
         stop_check = stop_check or (lambda: False)
+        if other_job is not None:
+            duty_stopped = stop_check
+            stop_check = lambda: duty_stopped() or _other_media_run(settings) is not other_job
         deadline = time.monotonic() + max(1.0, float(seconds))
         try:                                            # (v5.44.166) a folder of a kind is a сборка no more
             if active_asker is None:
                 cands = MD.STORE.candidates(root)
                 if cands:
                     STORE.register(root, [c for c in cands if not _in_libraries(settings, c)], whole=True)
-                PA.unset_copies(settings, root)
+                if other_job is None:
+                    PA.unset_copies(settings, root)
             PA.mark_old(root)                           # (v5.44.169) «не манга» of the rules of before: again
         except Exception as exc:  # noqa: BLE001 - its trouble does not stop the round: asked again next time
             _LOG.warning("parser manga: the сборки of before not taken off: %s: %s", type(exc).__name__, exc)
         items = STORE.items(root)
-        if active_asker is None:
-            try:
-                if _fill_galleries(settings, items, tell,
-                                   stop_check=lambda: stop_check() or time.monotonic() > deadline):
-                    items = STORE.items(root)
-            except Exception as exc:  # noqa: BLE001 - its trouble does not stop the round: asked again next time
-                _LOG.warning("parser manga: the pages of the galleries not asked for: %s: %s", type(exc).__name__, exc)
-        else:
+        if active_asker is not None:
             keys = candidate_keys or set()
             items = {key: item for key, item in items.items() if key in keys}
         check, places, later, again, auto = _due(items, time.time())
         cleanup = []
-        if active_asker is None:
+        if active_asker is None and other_job is None:
             for item in items.values():
                 cand = _cand(item)
                 for work in cand.works if cand is not None else ():
                     rec = state_of(item, work)
                     if rec.get("state") == MANGA and rec.get("copied") and rec.get("cards_to_trash"):
                         cleanup.append((cand, work, rec))
-        if not (check or places or later or again or auto or cleanup):
+        if active_asker is not None and not (check or places or later or again or auto or cleanup):
             return out
         asker = active_asker or background_asker(settings, stop_check)
+        if other_job is not None:
+            asker = Asker(settings, http=asker.http, e621=asker.e621, stop_check=stop_check, defer_cards=True)
 
         def look(pairs: list, keeps: int = 0) -> bool:
             """Each of ``pairs`` looked at again (``parser_manga_again.look_again``); ``keeps`` — not while the hour
@@ -2287,8 +2344,8 @@ def background_round(settings: dict, *, stop_check=None, seconds: float = ROUND_
                     out["more"] = True
                     return False
                 if got.get("wait"):
-                    out["wait"] = float(got["wait"])
-                    return True                         # the hour's searches spent: the others — later too
+                    out["wait"] = max(out["wait"], float(got["wait"]))
+                    continue                            # a local clue or direct link can still resolve the next work
                 if got.get("state") in (MANGA, NOT):
                     out["checked"] += 1
                 if got.get("state") == MANGA and not got.get("kept"):
@@ -2299,8 +2356,14 @@ def background_round(settings: dict, *, stop_check=None, seconds: float = ROUND_
                     out["no_room"] = got["no_room"]
                     return False
             return True
-        if not look(again):                             # (v5.44.166) «Перепроверить»: the owner waits for these
+        if not look(again):                             # the owner's new requests go first
             return out
+        if active_asker is None and other_job is None:
+            try:
+                _fill_galleries(settings, items, tell,
+                                stop_check=lambda: stop_check() or time.monotonic() > deadline)
+            except Exception as exc:  # noqa: BLE001 - its trouble does not stop the round: asked again next time
+                _LOG.warning("parser manga: the pages of the galleries not asked for: %s: %s", type(exc).__name__, exc)
         for cand, work, rec in cleanup:
             if stop_check() or time.monotonic() > deadline:
                 out["more"] = True
@@ -2329,11 +2392,18 @@ def background_round(settings: dict, *, stop_check=None, seconds: float = ROUND_
                 out["more"] = True
                 return out
             before = state_of(items.get(cand.key) or {}, work)
+            if before.get(PA.AGAIN):
+                if not look([(cand, work)]):
+                    return out
+                continue
             try:
                 verdict = check_work(asker, cand, work, later_not=True, kept=before)
             except Pace as pace:
                 verdict = paced(pace.wait)
-                out["wait"] = round(pace.wait, 1)
+                out["wait"] = max(out["wait"], round(pace.wait, 1))
+            except Exception as exc:  # one inaccessible folder must not stop its siblings
+                _LOG.warning("parser manga: %s not checked: %s: %s", work.name, type(exc).__name__, exc)
+                verdict = Verdict(WAIT, "", f"проверка сломалась: {type(exc).__name__}", later_at=int(time.time()) + LATER)
             if verdict is None:
                 continue
             if not verdict.state:
@@ -2343,6 +2413,8 @@ def background_round(settings: dict, *, stop_check=None, seconds: float = ROUND_
                         expected=before)
             if rec.get("state") in (MANGA, NOT, WAIT):
                 out["checked"] += 1
+                kind = {MANGA: "МАНГА", NOT: "НЕ МАНГА", WAIT: "ЖДЁТ"}[rec["state"]]
+                tell(line(kind, f"«{work.name}» — {rec.get('by') or kind}"))
             if rec.get("state") == MANGA:
                 out["manga"].append(work.name)
                 if rec.get("copied") and rec.get("fresh_copy"):
@@ -2548,7 +2620,7 @@ def rows(settings: dict) -> list:
                 # (v5.44.170) …its missing pages are being downloaded now (by themselves, or by his «Докачать»)
                 site["going"] = site["fill"] and PN.going(int(site.get("gallery") or 0))
             works.append({"key": work.key, "name": work.name, "state": rec.get("state") or "",
-                          "eh_photo": bool(rec.get("eh_photo")),
+                          "eh_photo": bool(rec.get("eh_photo")), "checked_at": int(rec.get("at") or 0),
                           "how": rec.get("how", ""), "by": rec.get("by", ""), "sim": rec.get("sim", 0),
                           # (v5.44.166) «Перепроверить»: marked to be looked at again (when, why later), and
                           # what the last second look said

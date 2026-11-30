@@ -9,6 +9,8 @@ on your computer.
 
 **[Download the latest version](https://github.com/Ucellar/Local_Booru/releases/latest)**
 
+Public video players that need JavaScript can use installed Microsoft Edge or Google Chrome in a temporary headless session. The Windows build includes Playwright. Source installs get it from requirements.lock.txt.
+
 <img src="screenshots/gallery.png" width="720" alt="Gallery">
 
 ## What it does

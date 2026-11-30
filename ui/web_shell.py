@@ -44,6 +44,8 @@ class WebShell(QMainWindow):
         self._offered = False
         self._page_in = False
         self._confirmed = False
+        self._tray = None                 # (v5.44.231) the icon by the clock (ui/tray.py), made when the window is built
+        self._quit = False                # «Выход» of the tray, the end of the session: × ends the program then
         self.web_gallery_page = None
         try:
             self._build()
@@ -55,8 +57,10 @@ class WebShell(QMainWindow):
     def _build(self) -> None:
         from core.app_context import AppContext
         from core.paths import APP_ICON_FILE
+        from ui.program_window import stage              # (v5.44.229) the steps, for the startup console
         self.context = AppContext()
         self.settings = self.context.settings            # the one live settings dict of this run
+        stage("окно: настройки прочитаны")
         from core.maintenance_coordinator import install_qt_activity_filter
         install_qt_activity_filter()                      # the idle checkpoint waits for a pause of the person
         if self.browser:
@@ -70,14 +74,17 @@ class WebShell(QMainWindow):
             from PySide6.QtGui import QIcon
             self.setWindowIcon(QIcon(str(APP_ICON_FILE)))
         from ui.web_gallery_page import WebGalleryPage
+        stage("окно: встроенный браузер загружен")
         self.web_gallery_page = WebGalleryPage(self, browser=self.browser, why=self._why)
         self.setCentralWidget(self.web_gallery_page)
+        stage("окно: страница браузера создана")
         view = self.web_gallery_page.view
         if view is not None:
             view.titleChanged.connect(self._title_changed)
             view.loadFinished.connect(self._page_loaded)
             view.page().renderProcessTerminated.connect(self._render_died)
         self.web_gallery_page.start()                     # the server and the bridge now, not at the first show
+        stage("окно: сервер страниц запущен, первая страница запрошена")
         self._asking = QTimer(self)
         self._asking.setInterval(1000)
         self._asking.timeout.connect(self._ask_large_download)
@@ -90,6 +97,36 @@ class WebShell(QMainWindow):
                                     changed=data.TAG_COUNTS.invalidate)
         except Exception as exc:  # the program opens all the same; what it does by itself waits for the next start
             _LOG.error("background duties did not start: %s", exc, exc_info=True)
+        try:                                      # (v5.44.204) what the memory is made of when it grows
+            from core import memory_watch
+            memory_watch.start()
+        except Exception as exc:  # the program opens all the same, without the watch
+            _LOG.error("memory watch did not start: %s", exc, exc_info=True)
+        stage("окно: фоновые обязанности запущены")
+        self._make_tray()
+
+    def _make_tray(self) -> None:
+        """(v5.44.231) The icon by the clock: there while the program runs (not for the small window of the pages
+        in the browser — it is itself what keeps the program going)."""
+        if self.browser:
+            return
+        try:
+            from ui import tray
+            if tray.available():
+                self._tray = tray.Tray(self)
+                from PySide6.QtGui import QGuiApplication
+                QGuiApplication.instance().commitDataRequest.connect(self._session_ends)
+        except Exception as exc:  # noqa: BLE001 - the program opens all the same, without the icon
+            _LOG.warning("the icon by the clock not made: %s: %s", type(exc).__name__, exc)
+            self._tray = None
+
+    def _session_ends(self, *_args) -> None:
+        self._quit = True                 # Windows is closing the session: the program ends, not hides
+
+    def quit_for_real(self) -> None:
+        """«Выход» of the icon by the clock: the program ends whatever × is set to do."""
+        self._quit = True
+        self.close()
 
     def _abandon(self) -> None:
         """The window failed to build: what it started is stopped, so the window in the browser starts clean (its own
@@ -152,6 +189,8 @@ class WebShell(QMainWindow):
         self._confirmed = True
         from ui import program_window
         program_window.started()
+        from ui import web_tabs
+        web_tabs.reopen(lambda: self.settings)    # (v5.44.227) the tabs the program was closed with
 
     def _render_died(self, status, code) -> None:
         """The page's renderer process ended: the page is blank.  Once — the page loads again; twice within
@@ -280,13 +319,27 @@ class WebShell(QMainWindow):
         if self._closing:
             event.accept()
             return
+        # (v5.44.231) «Закрытие окна сворачивает программу к часам»: × hides the window, the program works on —
+        # unless it is «Выход» of the icon, «Перезапустить» of a page, or the session ending
+        if self._tray is not None and not self._quit and self._tray.wants_close_to_tray():
+            from core import app_restart
+            if not app_restart.requested():
+                event.ignore()
+                self._tray.hide_window()
+                return
         self._closing = True
+        if self._tray is not None:
+            self._tray.gone()
         if self._asking is not None:
             self._asking.stop()
         self._close_plan_box()
         self.hide()
         from ui import web_tabs
         web_tabs.close_all()                  # (v5.44.117) the window of tabs ends with the program's window
+        from core import window_place
+        window_place.flush()                  # (v5.44.227) where the windows were: written now
+        from core import activity
+        activity.flush()                      # (v5.44.231) what was watched and read today: written now
         from core import background_duties
         from core.shutdown import begin_shutdown
         from ui import program_window

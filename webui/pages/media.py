@@ -13,6 +13,7 @@ import threading
 from pathlib import Path
 from urllib.parse import quote
 
+from core.video_probe import VIDEO_MIME_TYPES
 from webui import data
 from webui.server import Request, Response
 
@@ -22,8 +23,7 @@ _MAKING = threading.BoundedSemaphore(max(2, min(6, (os.cpu_count() or 4) // 2)))
 KEEP = "private, max-age=31536000, immutable"     # an address with the current version: the same bytes for good
 FRESH = "no-cache"                                 # no version or an old one: asked again every time
 
-for _ext, _type in ((".webp", "image/webp"), (".avif", "image/avif"), (".jxl", "image/jxl"), (".webm", "video/webm"),
-                    (".mkv", "video/x-matroska"), (".m4v", "video/mp4"), (".mp4", "video/mp4")):
+for _ext, _type in ((".webp", "image/webp"), (".avif", "image/avif"), (".jxl", "image/jxl"), *VIDEO_MIME_TYPES.items()):
     mimetypes.add_type(_type, _ext)
 
 
@@ -33,29 +33,12 @@ def register(router) -> None:
     router.add("GET", r"/poster/(?P<id>\d+)", poster)
 
 
-def _card_file(req: Request, *, picture: bool = False) -> tuple[Path | None, str]:
-    """(file, Cache-Control for the answer).  ``picture`` — its preview or poster (a video's: another version,
-    ``data.picture_version``)."""
-    path, version = data.file_and_version_of(req.settings, int(req.params["id"]))
-    if picture and version and path is not None:
-        version = data.picture_version(version, path)
-    asked = req.arg("v")
-    return path, (KEEP if asked and version and asked == version else FRESH)
+def _cache(req: Request, version: str) -> str:
+    return KEEP if version and req.arg("v") == version else FRESH
 
 
 def thumb(req: Request) -> Response:
-    path, keep = _card_file(req, picture=True)
-    if path is None:
-        return _placeholder("нет файла")
-    from core.image_safe import cached_thumbnail_path, card_thumbnail_size, safe_thumbnail_path
-    size = card_thumbnail_size(req.settings)   # the size made at import: usually already on disk
-    made = cached_thumbnail_path(path, *size)
-    if not made:
-        with _MAKING:
-            made = safe_thumbnail_path(str(path), *size)
-    if not made or not Path(made).is_file():
-        return _placeholder("нет превью")
-    return Response(200, content_type="image/jpeg", file=Path(made), headers={"Cache-Control": keep})
+    return _picture(req, thumbnail=True)
 
 
 POSTER_SIZE = 1280
@@ -63,23 +46,34 @@ POSTER_SIZE = 1280
 
 def poster(req: Request) -> Response:
     """A large frame of a video (or a large preview of a picture) for the post page."""
-    path, keep = _card_file(req, picture=True)
-    if path is None:
+    return _picture(req, thumbnail=False)
+
+
+def _picture(req: Request, *, thumbnail: bool) -> Response:
+    source, version = data.file_and_version_of(req.settings, int(req.params["id"]), picture=True)
+    if source is None:
         return _placeholder("нет файла")
-    from core.image_safe import safe_thumbnail_path
-    with _MAKING:
-        made = safe_thumbnail_path(str(path), POSTER_SIZE, POSTER_SIZE)
+    headers = {"Cache-Control": _cache(req, version)}
+    if isinstance(source, tuple):
+        body, content_type = source
+        return Response(200, body, content_type, headers)
+    from core.image_safe import cached_thumbnail_path, card_thumbnail_size, safe_thumbnail_path
+    size = card_thumbnail_size(req.settings) if thumbnail else (POSTER_SIZE, POSTER_SIZE)
+    made = cached_thumbnail_path(source, *size) if thumbnail else None
+    if not made:
+        with _MAKING:
+            made = safe_thumbnail_path(str(source), *size)
     if not made or not Path(made).is_file():
-        return _placeholder("нет кадра")
-    return Response(200, content_type="image/jpeg", file=Path(made), headers={"Cache-Control": keep})
+        return _placeholder("нет превью" if thumbnail else "нет кадра")
+    return Response(200, content_type="image/jpeg", file=Path(made), headers=headers)
 
 
 def media(req: Request) -> Response:
-    path, keep = _card_file(req)
+    path, version = data.file_and_version_of(req.settings, int(req.params["id"]))
     if path is None:
         return Response.not_found("Файла этой карточки нет на диске")
     ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    headers = {"Cache-Control": keep}
+    headers = {"Cache-Control": _cache(req, version)}
     if req.arg("download"):
         headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(path.name)}"
     return Response(200, content_type=ctype, file=path, headers=headers)

@@ -45,6 +45,7 @@ FETCH_TIMEOUT = 60.0           # (v5.44.132) seconds for the browser's own reque
 FETCH_LIMIT = 64 * 1024 * 1024  # an answer bigger than this is not taken (a picture of a chapter is a few MB at most)
 POLL_MS = 100                  # how often the page is asked whether the answer came
 DOCUMENT_POLL_MS = 250         # a full document and its check need fewer polls than a bytes request
+FETCH_HEADERS = ("Authorization", "Accept")   # (v5.44.210) the only headers an asker may add to the browser's request
 
 
 class _ManualPage(QWebEnginePage):
@@ -287,7 +288,7 @@ class PageFetch(QObject):
 # (v5.44.132) the browser's own request: ``fetch`` in the page of the site's origin; the answer kept in the page until
 # it is taken (base64 — runJavaScript gives strings, not bytes)
 _FETCH_JS = """(function(){var box = window.__lbFetch = window.__lbFetch || {}; var id = %s; box[id] = null;
-fetch(%s, {credentials: "include", referrer: %s, cache: "no-store"}).then(function(r){
+fetch(%s, {credentials: "include", referrer: %s, cache: "no-store", headers: %s}).then(function(r){
   return r.arrayBuffer().then(function(buf){
     if (buf.byteLength > %d) { box[id] = {status: r.status, error: "big"}; return; }
     var b = new Uint8Array(buf), s = "";
@@ -339,9 +340,13 @@ class BytesFetch(QObject):
     origin made in place, ``fetch`` in it, the answer taken by polling.  Ends by itself (:data:`FETCH_TIMEOUT`); its
     page is destroyed explicitly, as :class:`PageFetch`'s."""
 
-    def __init__(self, profile, url: str, box: dict, done, parent=None, referer: str = "", limit: int = 0):
+    def __init__(self, profile, url: str, box: dict, done, parent=None, referer: str = "", limit: int = 0,
+                 headers: dict | None = None):
         super().__init__(parent)
         parsed = urlparse(url)
+        # (v5.44.210) the grabber's search page asked by the browser: the site's API key goes with it (``Authorization``)
+        self._headers = {name: str(value) for name, value in (headers or {}).items()
+                         if name in FETCH_HEADERS and isinstance(value, str) and "\n" not in value and "\r" not in value}
         self._origin = f"{parsed.scheme}://{parsed.netloc}"
         mine = urlparse(referer or "")
         self._referer = referer if f"{mine.scheme}://{mine.netloc}" == self._origin else self._origin + "/"
@@ -377,7 +382,8 @@ class BytesFetch(QObject):
             self._finish(error="Браузер окна программы не открыл страницу сайта для запроса")
             return
         self._asked = True
-        script = _FETCH_JS % (self._key, json.dumps(self._url), json.dumps(self._referer), self._limit)
+        script = _FETCH_JS % (self._key, json.dumps(self._url), json.dumps(self._referer), json.dumps(self._headers),
+                              self._limit)
         self._page.runJavaScript(script, 0, self._started)
 
     def _started(self, _value) -> None:

@@ -21,6 +21,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Callable
+from core.file_safety import replace_retrying
 
 _LOG = logging.getLogger("local_booru.visual")
 _WORK = threading.Lock()
@@ -472,7 +473,7 @@ def _save_result(settings: dict, result: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".json.part")
         tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
+        replace_retrying(tmp, path)
     except OSError as exc:  # the page shows the journal anyway
         _LOG.warning("visual check result not saved: %s", exc)
 

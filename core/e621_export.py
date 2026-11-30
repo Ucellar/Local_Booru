@@ -32,6 +32,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from core.file_safety import replace_retrying
 
 EXPORTS_URL = "https://e621.net/db_exports.json"
 POSTS_URL = "https://e621.net/posts.json"
@@ -591,7 +592,7 @@ def _build(gz: Path, stop, *, export_date: str, size: int, checksum: str) -> Non
     con.close()
     if rows == 0:
         raise _Failed("в выгрузке e621 не нашлось ни одного поста")
-    tmp.replace(final)
+    replace_retrying(tmp, final)
     _write_json(_pointer(), {"db": final.name, "export_date": export_date, "rows": rows, "built_at": time.time()})
     _set(rows=rows)
 

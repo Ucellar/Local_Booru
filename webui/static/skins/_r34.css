@@ -285,7 +285,7 @@ a:hover { color: var(--link-hover); text-decoration: underline; }
 .post-nav .nav-prev::before { content: "< "; }
 .post-nav .nav-next::after { content: " >"; }
 .post-nav .nav-text { text-transform: lowercase; }
-.post-nav .nav-back { font-size: 12px; align-self: center; }
+.post-nav .nav-back, .post-nav .nav-random { font-size: 12px; align-self: center; }
 .post-media { background: transparent; }
 .post-stage { overflow: visible; }
 

@@ -512,6 +512,14 @@ class Library:
             episode = self._episodes.get(str(episode_id))
             return (self._by_id.get(episode.series_id), episode) if episode else (None, None)
 
+    def preview_episode(self, root: str, episode_id: str) -> Episode | None:
+        """Look up an image request without waiting on a scan of the video disk."""
+        with self._lock:
+            if (root != self._root or time.time() - self._at >= self.ttl) and not self._rescanning:
+                self._rescanning = True
+                threading.Thread(target=self._rescan, args=(root,), name="video-rescan", daemon=True).start()
+            return self._episodes.get(episode_id) if root == self._root else None
+
     def by_key(self, root, key: str) -> Series | None:
         """(v5.44.121) The series whose memory key (:func:`series_key`) is ``key`` — a title of a site downloaded or
         described here («yummy:<alias>»), or «folder:<id>»."""
@@ -939,6 +947,8 @@ def record_file(series: Series, episode: Episode, position: float, duration: flo
         return {}
     item = PROGRESS.record(series_key(series), unit.key, position, duration, ended=ended, name=series.title,
                            ending=ending)
+    from core import activity                    # (v5.44.231) «Статистика»: the time it was watched, by days
+    activity.watched(series_key(series), unit.key, position, name=series.title)
     done = unit.key in (item.get("watched") or [])
     return {"pos": 0.0 if done else round(float(position or 0), 1), "dur": round(float(duration or 0), 1), "done": done}
 
@@ -974,13 +984,8 @@ def card_key(item: dict) -> str:
 # ── pictures ─────────────────────────────────────────────────────────────────────
 def episode_frame(episode: Episode, width: int, height: int) -> Path | None:
     """A frame of the episode (kept in the thumbnail cache)."""
-    from core.image_safe import _cache_name, _video_thumbnail_path, cached_thumbnail_path
-    path = Path(episode.path)
-    made = cached_thumbnail_path(path, width, height, flavor="")     # a series' frame: as before (not a card's)
-    if not made:
-        out = _cache_name(path, width, height)
-        made = _video_thumbnail_path(path, out, width, height)
-    return Path(made) if made and Path(made).is_file() else None
+    from core.video_preview import picture
+    return picture(episode.path, max(32, width), max(32, height), None, SLIDES)
 
 
 SLIDES = 6                     # frames of an episode shown one after another while it is chosen and not played
@@ -989,44 +994,24 @@ SLIDES = 6                     # frames of an episode shown one after another wh
 def episode_slide(episode: Episode, n: int, width: int, height: int) -> Path | None:
     """The ``n``-th (0…SLIDES-1) of :data:`SLIDES` frames of the episode — at (n+1)/(SLIDES+1) of its length —,
     kept in the thumbnail cache beside its poster frame (None — the video gives no picture there)."""
-    from core.image_safe import _TOUCH_EVERY, _cache_name, _remember_thumb_source, _temp_name, swap_in
+    from core.video_preview import picture
     if not 0 <= int(n) < SLIDES:
         return None
-    path = Path(episode.path)
-    base = _cache_name(path, width, height)            # the file's own size and time are in the name
-    out = base.with_name(f"{base.stem}-slide{n}of{SLIDES}.jpg")
-    try:
-        st = out.stat()
-        if st.st_size > 0:
-            if time.time() - st.st_mtime > _TOUCH_EVERY:
-                out.touch()                            # «used lately»: the cache trimming keeps it
-            return out
-    except OSError:
-        pass
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _temp_name(out)
-    try:
-        import cv2
-        from PIL import Image
+    return picture(episode.path, width, height, int(n), SLIDES)
 
-        from core.image_safe import video_frame, video_frame_count
-        frames = video_frame_count(path)
-        if frames <= SLIDES * 2:                       # too short for frames of its own (or its length unknown)
-            return None
-        frame = video_frame(path, int(frames * (n + 1) / (SLIDES + 1)))
-        if frame is None:
-            return None
-        picture = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-        picture.thumbnail((width, height), Image.Resampling.LANCZOS)
-        picture.save(tmp, "JPEG", quality=88, optimize=True)
-    except Exception as exc:  # OpenCV missing, or the file unreadable for it: the poster frame stays alone
-        _LOG.debug("slide %s of %s not made: %s", n, path, exc)
-        tmp.unlink(missing_ok=True)
+
+PEEKS = 60                     # (v5.44.230) the places of an episode whose frames the seek line shows under the mouse
+PEEK_SIZE = (240, 135)
+
+
+def episode_peek(episode: Episode, n: int) -> Path | None:
+    """(v5.44.230) The frame the seek line of the player shows under the mouse: the ``n``-th (0…PEEKS-1) of
+    :data:`PEEKS` places of the episode — at (n+1)/(PEEKS+1) of its length —, small, made when first asked and kept
+    in the thumbnail cache (None — not made yet, or the video gives no picture there)."""
+    from core.video_preview import picture
+    if not 0 <= int(n) < PEEKS:
         return None
-    if not swap_in(tmp, out):                          # another request made it a moment earlier: that one is used
-        return out if out.is_file() else None
-    _remember_thumb_source(out, path)
-    return out
+    return picture(episode.path, *PEEK_SIZE, int(n), PEEKS)
 
 
 def poster_picture(series: Series, width: int, height: int) -> Path | None:

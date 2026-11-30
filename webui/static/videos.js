@@ -277,7 +277,7 @@
   function setupSkips(holder) {
     let skips = {};
     try { skips = JSON.parse(holder.dataset.skips || "{}") || {}; } catch (_) { skips = {}; }
-    const kinds = ["opening", "ending"].filter((k) => Array.isArray(skips[k]) && skips[k][1] > skips[k][0]);
+    const kinds = ["intro", "recap", "opening", "ending"].filter((k) => Array.isArray(skips[k]) && skips[k][1] > skips[k][0]);
     if (!kinds.length) return;
     const screen = holder.matches("video") ? holder.closest(".vscreen") : holder.querySelector(".nv-screen");
     const buttons = {};
@@ -355,7 +355,8 @@
 
   // ── the chosen episode, not played yet: its frames one after another, each fading into the next ──
   // The program makes them (/videos/frame/<episode>?n=0…count-1) one at a time, a little before each is shown; a
-  // frame it cannot make is passed over.  They stop while the episode plays: the program's player marks its box
+  // frame it cannot make is passed over — (v5.44.211) one it was still making (it goes on: a busy computer) is asked
+  // once more after the others.  They stop while the episode plays: the program's player marks its box
   // «started» (booru.js), a browser's <video> plays under them — then they are gone for good.
   const slides = document.querySelector(".vslides[data-episode]");
   const still = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -369,21 +370,40 @@
     const button = slides.querySelector(".nv-big");
     const pictures = [];                   // the frames got, in their order
     let asked = 0;                         // the next frame to ask for
+    const again = [];                      // frames not had at the first asking: asked once more, after the others
     let at = -1;                           // the one on view
     let coming = null;                     // the next frame, being got
+    let cancelPicture = null;
     let timer = 0;
 
     const gone = () => slides.classList.contains("gone");
     const watching = () => gone() || (box && box.classList.contains("started")) || (video && !video.paused);
+    const left = () => asked < count || again.length > 0;
     const fetchNext = () => new Promise((resolve) => {
-      if (asked >= count) { resolve(null); return; }
+      if (!left() || watching() || document.hidden) { resolve(null); return; }
+      const first = asked < count;
+      const n = first ? asked++ : again.shift();
       const img = new Image();
       img.className = "vslide";
       img.alt = "";
       img.decoding = "async";
-      img.onload = () => resolve(img);
-      img.onerror = () => resolve(fetchNext());              // no frame there: the next one
-      img.src = "/videos/frame/" + encodeURIComponent(slides.dataset.episode) + "?n=" + asked++;
+      img.onload = () => {
+        cancelPicture = null;
+        resolve(img);
+      };
+      img.onerror = () => {
+        cancelPicture = null;
+        if (first) again.push(n);                          // still being made, perhaps: once more at the end
+        resolve(fetchNext());                              // no frame there now: the next one
+      };
+      cancelPicture = () => {
+        img.onload = img.onerror = null;
+        img.removeAttribute("src");
+        cancelPicture = null;
+        if (first) asked--; else again.unshift(n);
+        resolve(null);
+      };
+      img.src = "/videos/frame/" + encodeURIComponent(slides.dataset.episode) + "?n=" + n;
     });
     const show = (img) => {
       const before = slides.querySelector(".vslide.on");
@@ -396,9 +416,9 @@
     };
     const tick = async () => {
       timer = 0;
-      if (gone()) return;
+      if (watching()) return;
       if (!watching() && !document.hidden) {
-        if (!coming && asked < count) coming = fetchNext();
+        if (!coming && left()) coming = fetchNext();
         const fresh = coming ? await coming : null;
         coming = null;
         if (fresh) {
@@ -407,18 +427,34 @@
         } else if (pictures.length > 1) {
           at = (at + 1) % pictures.length;
         }
-        if (gone()) return;
-        if (at >= 0 && !watching()) show(pictures[at]);
-        if (asked < count) coming = fetchNext();             // ready by its turn
+        if (watching()) return;
+        if (!document.hidden) {
+          if (at >= 0) show(pictures[at]);
+          if (left()) coming = fetchNext();                  // ready by its turn
+        }
       }
       timer = setTimeout(tick, SHOW);
     };
-    if (video) {
-      video.addEventListener("play", () => {
-        slides.classList.add("gone");
-        clearTimeout(timer);
+    const stop = () => {
+      slides.classList.add("gone");
+      clearTimeout(timer);
+      if (cancelPicture) cancelPicture();
+    };
+    if (video) video.addEventListener("play", stop, {once: true});
+    if (box) {
+      const observer = new MutationObserver(() => {
+        if (!box.classList.contains("started")) return;
+        observer.disconnect();
+        stop();
       });
+      observer.observe(box, {attributes: true, attributeFilter: ["class"]});
     }
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && cancelPicture) cancelPicture();
+    });
+    window.addEventListener("pagehide", () => {
+      if (cancelPicture) cancelPicture();
+    });
     timer = setTimeout(tick, FIRST);
   }
   actions["vid-play"] = () => {
@@ -688,7 +724,7 @@
       }
       const voices = found.voices || [];
       if (manyDubs() && voices.length) {
-        // (v5.44.152) by player: why nothing is downloaded from it, and where its voice-overs can be watched
+        // Catalogue entries with no playable address are grouped by player.
         for (const c of found.closed || []) {
           const line = element("p", "vfound-voices");
           line.append(element("span", "vfound-voices-label", "Только в плеере " + c.player + ":"));
@@ -710,19 +746,20 @@
           const chip = element("span", "voice" + (v.here ? " here" : ""), v.name + (v.here ? " — скачать можно" : ""));
           line.append(chip);
         }
-        if (voices.some((v) => !v.here)) line.append(element("span", "vfound-voices-rest", "остальные — только в закрытом плеере страницы"));
+        if (voices.some((v) => !v.here)) line.append(element("span", "vfound-voices-rest", "для остальных озвучек ссылка на скачивание не найдена"));
         sourceBox.append(line);
       }
       sourceBox.hidden = !sourceBox.children.length;
       const folderName = String(found.folder || "").split(/[\\/]/).filter(Boolean).pop() || found.folder || "";
       const where = foundBox.querySelector(".vfound-where");
-      where.textContent = "Папка «" + folderName + "» — " + (found.new_folder ? "новая" : "уже есть, новые серии лягут в неё");
-      where.title = String(found.folder || "");
+      where.textContent = found.single ? "Видео → Длинные видео" : "Папка «" + folderName + "» — "
+        + (found.new_folder ? "новая" : "уже есть, новые серии лягут в неё");
+      where.title = found.single ? "" : String(found.folder || "");
       const notes = [];
       if (found.episodes) notes.push("Серии сайт показывает на своих страницах — прочитано страниц серий: " + found.episodes + ".");
-      if (found.streams) notes.push("Ещё на странице видео потоком DASH (.mpd): такие программа не скачивает.");
-      if (found.hidden) notes.push("Часть ссылок плеер прячет (зашифрованы или вместо них заглушки): такие программа не скачивает.");
-      if (found.frames && found.frames.length) notes.push("На странице есть плеер другого сайта (" + found.frames.join(", ") + "): оттуда программа не скачивает.");
+      if (found.streams) notes.push("Часть потоков на странице недоступна для скачивания.");
+      if (found.hidden) notes.push("Для части видео плеер указал код или заглушку вместо прямой ссылки.");
+      if (found.frames && found.frames.length) notes.push("Встроенные плееры на странице: " + found.frames.join(", ") + ".");
       const notesBox = foundBox.querySelector(".vfound-notes");
       notesBox.textContent = "";
       notes.forEach((text) => notesBox.append(element("p", "", text)));
@@ -750,7 +787,7 @@
       label.title = [f.title, f.note, (f.group ? f.group + " / " : "") + f.name,
         f.size ? (f.stream ? "≈ " : "") + megabytes(f.size) : "", f.blocked ? "Не скачать: " + f.blocked : ""]
         .filter(Boolean).join("\n");
-      tick.setAttribute("aria-label", [f.kind === "audio" ? "Звук" : "Серия " + (f.label || ""), quality,
+      tick.setAttribute("aria-label", [found.single ? found.title : f.kind === "audio" ? "Звук" : "Серия " + (f.label || ""), quality,
         f.length ? clock(f.length) : "", said].filter(Boolean).join(", "));
       return label;
     }
@@ -791,7 +828,7 @@
         section.append(grid);
         list.append(section);
       }
-      foundBox.querySelector(".vpick-head h3").textContent = found.files.every((f) => f.kind === "audio") ? "Файлы"
+      foundBox.querySelector(".vpick-head h3").textContent = found.single ? "Видео" : found.files.every((f) => f.kind === "audio") ? "Файлы"
         : found.files.some((f) => f.kind === "audio") ? "Серии и звук" : "Серии";
     }
 
@@ -1035,6 +1072,9 @@
       foundBox.classList.toggle("many-dubs", manyDubs());
       lastPicked = -1;
       showCard(st);
+      foundBox.querySelector(".video-follow")?.remove();
+      foundBox.querySelector(".vpick").after(LB.videoFollow(found, findId,
+        () => manyDubs() ? qualityPick.value : "", () => manyDubs() && mergeTick.checked));
       showTiles();
       paintRun();
       countChosen();
@@ -1074,14 +1114,14 @@
       const files = chosen().map((i) => found.files[i]).filter(Boolean);
       const open = tiles().filter((t) => !t.querySelector("input").disabled).length;
       const videos = files.filter((f) => f.kind === "video").length;
-      const what = videos === files.length ? plural(files.length, ["серию", "серии", "серий"])
+      const what = found.single ? "видео" : videos === files.length ? plural(files.length, ["серию", "серии", "серий"])
         : plural(files.length, ["файл", "файла", "файлов"]);
       goButton.disabled = !files.length || busyHere();
-      goButton.textContent = files.length ? goWord() + what : "Отметьте серии";
+      goButton.textContent = files.length ? goWord() + what : (found.single ? "Отметьте видео" : "Отметьте серии");
       const bytes = files.reduce((total, f) => total + (Number(f.size) || 0), 0);
       const folderName = String(found.folder || "").split(/[\\/]/).filter(Boolean).pop() || "";
       sum.textContent = (bytes ? (files.some((f) => f.stream) ? "≈ " : "") + megabytes(bytes) + ", " : "")
-        + "в папку «" + folderName + "»";
+        + (found.single ? "в «Видео → Длинные видео»" : "в папку «" + folderName + "»");
       pickCount.textContent = open ? "отмечено " + files.length + " из " + open
         : "все уже скачаны";
       foundBox.classList.toggle("all-had", !open);
@@ -1242,7 +1282,7 @@
       meterBox.querySelector("progress").value = Math.round(whole * 1000);
       meterBox.querySelector(".vmeter-pct").textContent = Math.floor(whole * 100) + "%";
       const f = runMine && found && found.files[Number(m.file)];
-      const name = f && f.kind === "video" && f.label ? "Серия " + f.label
+      const name = f && found.single ? found.title : f && f.kind === "video" && f.label ? "Серия " + f.label
         : !runMine && m.name ? String(m.name).replace(/\.[^.]+$/, "") : "Файл";
       const bits = [];
       if (m.total) bits.push(Math.floor(part * 100) + "% (" + megabytes(m.done) + " из " + megabytes(m.total) + ")");
@@ -1260,7 +1300,7 @@
         return;
       }
       const done = Number(sumUp.done) || 0, failed = Number(sumUp.failed_files) || 0, had = Number(sumUp.whole) || 0;
-      const videos = found && found.files.every((f) => f.kind === "video");
+      const videos = found && !found.single && found.files.every((f) => f.kind === "video");
       let text = st.status === "failed" ? (st.error || "Скачивание прервалось — причина в подробностях")
         : (st.status === "stopped" || sumUp.stopped ? "Остановлено: " : "Готово: ")
           + (done ? "скачано " + plural(done, videos ? ["серия", "серии", "серий"] : ["файл", "файла", "файлов"])
@@ -1311,8 +1351,13 @@
           showQueue(queue);
           showResult(st, busy);
           showRestoring(st);
-          openLink.hidden = busy || !(mine || foundBox.hidden) || !st.series_url;
-          if (st.series_url) openLink.querySelector("a").href = st.series_url;
+          const target = st.card_id ? "/post/" + st.card_id : st.series_url;
+          openLink.hidden = busy || !(mine || foundBox.hidden) || !target;
+          if (target) {
+            const link = openLink.querySelector("a");
+            link.href = target;
+            link.textContent = st.card_id ? "Открыть видео" : "Открыть сериал";
+          }
           countChosen();
         },
         onEnd() {
@@ -1402,7 +1447,7 @@
       const form = event.currentTarget;
       const button = form.querySelector('button[type="submit"]');
       const address = form.url.value.trim();
-      if (!address) { say(button, "Вставьте ссылку на страницу тайтла", true); form.url.focus(); return; }
+      if (!address) { say(button, "Вставьте ссылку на страницу, видеофайл или плейлист", true); form.url.focus(); return; }
       try {
         await postJson("/api/videos/find", { url: address });
         searching(button);

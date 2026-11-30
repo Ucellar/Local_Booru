@@ -85,10 +85,12 @@ def opened() -> "TabsWindow | None":
     return _WINDOW
 
 
-def open_tab(url: QUrl, *, background: bool = False, settings_provider=None) -> bool:
+def open_tab(url: QUrl, *, background: bool = False, settings_provider=None, later: bool = False,
+             title: str = "") -> bool:
     """The program's address ``url`` in a new tab of the window of tabs — the window made and shown when there is none;
     ``background`` (the middle button, Ctrl+click) — the tab shown is not changed and the window not brought to the front
-    when it was open already.  False — no window of tabs here (no Qt WebEngine)."""
+    when it was open already; ``later`` — (v5.44.227) its page is loaded when the tab is first shown (the tabs opened
+    again at the start: named ``title`` until then).  False — no window of tabs here (no Qt WebEngine)."""
     global _WINDOW
     if QWebEngineView is None:
         return False
@@ -99,7 +101,7 @@ def open_tab(url: QUrl, *, background: bool = False, settings_provider=None) -> 
     if first:
         window = TabsWindow(settings_provider)
         _WINDOW = window
-    tab = window.add(url, front=first or not background)
+    tab = window.add(url, front=first or not background, later=later and not first, title=title)
     if first:
         window.show_first()
     elif not background:
@@ -112,13 +114,41 @@ def open_tab(url: QUrl, *, background: bool = False, settings_provider=None) -> 
 def close_all() -> None:
     """The main window closes: the window of tabs with it (the program ends with the main window — and Qt quits only
     when no window is left)."""
+    global _WITH_PROGRAM
     window = _WINDOW
     if window is not None:
+        _WITH_PROGRAM = True         # (v5.44.227) its tabs stay remembered: the next start opens them again
         try:
             window.close()
         except RuntimeError as exc:
             _LOG.warning("the window of tabs not closed: %s", exc)
+        finally:
+            _WITH_PROGRAM = False
     _dispose()
+
+
+_WITH_PROGRAM = False                # the window of tabs is closing because the program is
+
+
+def reopen(settings_provider=None) -> int:
+    """(v5.44.227) The tabs the window of tabs had when the program was closed, opened again («Открывать там, где
+    закрыли»): the first one loads its page, the others when they are first shown.  How many were opened."""
+    from core import window_place
+    from webui import service
+    server = service.running()
+    if server is None or _WINDOW is not None:
+        return 0
+    try:
+        settings = dict(settings_provider() or {}) if settings_provider else {}
+    except Exception as exc:  # noqa: BLE001 - the provider is the program's; no tabs is no harm
+        _LOG.warning("the tabs not opened again: %s: %s", type(exc).__name__, exc)
+        return 0
+    opened_now = 0
+    for where, title in window_place.start_tabs(settings):
+        if open_tab(QUrl(server.login_url(window_place.still(where))), background=True,
+                    settings_provider=settings_provider, later=True, title=title):
+            opened_now += 1
+    return opened_now
 
 
 def _dispose() -> None:
@@ -537,7 +567,11 @@ class Tab(QWidget):
         self._screen_was = None
         self._screen_since = 0.0
         self._screen_claimed = False
+        self._screen_timer = QTimer(self)        # one check of the claim, for the page loaded last (as the main window's)
+        self._screen_timer.setSingleShot(True)
+        self._screen_timer.timeout.connect(self._screen_check)
         self._died_at = 0.0
+        self.pending = None           # (v5.44.227) the address its page loads when the tab is first shown
         self.look = None              # (v5.44.159) the colours its page said last (None — none yet)
         self.ground((_LOOK or _system_look())["bg"])
         self.view.loadStarted.connect(self._load_started)
@@ -553,11 +587,28 @@ class Tab(QWidget):
     def current_path(self) -> str:
         return self.view.url().path()
 
+    def address(self) -> str:
+        """(v5.44.227) The place its page shows — or will, once the tab is shown (``core.window_place``)."""
+        from core import window_place
+        from ui.web_gallery_page import address_of
+        if self.pending is not None:
+            from urllib.parse import parse_qs, urlsplit
+            asked = parse_qs(urlsplit(self.pending.toString()).query).get("next") or [""]
+            return window_place.place(asked[0])
+        return window_place.place(address_of(self.view.url()))
+
+    def load_pending(self) -> None:
+        """The tab is shown for the first time: its page now."""
+        url, self.pending = self.pending, None
+        if url is not None:
+            self.view.load(url)
+
     def toggle_fullscreen(self) -> None:
         self.owner.toggle_fullscreen()
 
-    def video_screen(self, on: bool) -> None:
-        """⛶ of the page's player: this window full screen for it, and back to the state it had."""
+    def video_screen(self, on: bool, own: bool = False) -> None:
+        """⛶ of the page's player: this window full screen for it, and back to the state it had.  (``own`` — the
+        player is the program's own: the main window draws its picture itself then; a tab has no such player.)"""
         if not on:
             self.leave_screen()
             return
@@ -578,6 +629,7 @@ class Tab(QWidget):
         if not self._screen:
             return
         self._screen = False
+        self._screen_timer.stop()                # (nothing to check: the screen is given back)
         window = self.owner
         window.screen_keys(False)
         was, self._screen_was = self._screen_was, None
@@ -624,13 +676,14 @@ class Tab(QWidget):
 
     def _load_started(self) -> None:
         self._screen_claimed = False
+        self._screen_timer.stop()                # (the page before is leaving: its check is not this page's)
         self.owner.loading_of(self, True)
 
     def _load_finished(self, _ok: bool) -> None:
         self.owner.loading_of(self, False)
         self.read_look()
         if self._screen:
-            QTimer.singleShot(SCREEN_CLAIM_MS, self._screen_check)
+            self._screen_timer.start(SCREEN_CLAIM_MS)
 
     def _screen_check(self) -> None:
         if self._screen and not self._screen_claimed:
@@ -787,12 +840,14 @@ class TabsWindow(QMainWindow):
         self.main_button.setEnabled(isinstance(tab, Tab))
 
     # ── the tabs ────────────────────────────────────────────────────────────────────────────────────────────────────
-    def add(self, url: QUrl, *, front: bool = True) -> Tab:
+    def add(self, url: QUrl, *, front: bool = True, later: bool = False, title: str = "") -> Tab:
         mark = f"t{next(_MARKS)}"
         tab = Tab(self, mark)
         _TABS[mark] = tab
-        index = self.tabs.addTab(tab, "Загрузка…")
-        self.tabs.setTabToolTip(index, "Загрузка…")
+        waits = later and not front              # (v5.44.227) its page — when the tab is first shown
+        name = (_clean_title(title) or TITLE) if waits else "Загрузка…"
+        index = self.tabs.addTab(tab, name.replace("&", "&&"))
+        self.tabs.setTabToolTip(index, name)
         close = QToolButton(self.bar)            # (v5.44.159) its own ×: in the strip's colours
         close.setObjectName("lbTabClose")
         close.setToolTip("Закрыть вкладку (Ctrl+W)")
@@ -806,11 +861,27 @@ class TabsWindow(QMainWindow):
         self._dress(index)
         tab.view.titleChanged.connect(lambda title, tab=tab: self._titled(tab, title))
         tab.view.urlChanged.connect(lambda _url, tab=tab: self._moved(tab))
-        tab.view.load(url)
+        if waits:
+            tab.pending = url
+            tab.kept_title = name
+        else:
+            tab.view.load(url)
         if front:
             self.tabs.setCurrentWidget(tab)
             tab.view.setFocus()
+        self._remember()
         return tab
+
+    def _remember(self) -> None:
+        """(v5.44.227) The tabs as they are now — for the next start (``core.window_place``)."""
+        from core import window_place
+        found = []
+        for index in range(self.tabs.count()):
+            tab = self.tabs.widget(index)
+            if isinstance(tab, Tab):
+                title = getattr(tab, "kept_title", "") if tab.pending is not None else _clean_title(tab.view.title())
+                found.append((tab.address(), title))
+        window_place.remember_tabs(found)
 
     def _moved(self, tab: Tab) -> None:
         """A tab's page is another address now: its section's icon, «Назад» and «Вперёд»."""
@@ -820,6 +891,7 @@ class TabsWindow(QMainWindow):
         self._dress(index)
         if self.tabs.currentWidget() is tab:
             self._ways(tab)
+        self._remember()
 
     def close_tab(self, index: int) -> None:
         """A tab closed: its page goes (its own player with it); the last one — the window closes."""
@@ -833,6 +905,8 @@ class TabsWindow(QMainWindow):
         tab.deleteLater()            # (its parent keeps it until then: never the garbage collector's)
         if self.tabs.count() == 0:
             self.close()
+        else:
+            self._remember()
 
     def _titled(self, tab: Tab, title: str) -> None:
         index = self.tabs.indexOf(tab)
@@ -843,6 +917,7 @@ class TabsWindow(QMainWindow):
         self.tabs.setTabToolTip(index, name or TITLE)
         if self.tabs.currentWidget() is tab:
             self._show_title(tab)
+        self._remember()
 
     def _show_title(self, tab) -> None:
         name = _clean_title(tab.view.title()) if isinstance(tab, Tab) else ""
@@ -853,6 +928,8 @@ class TabsWindow(QMainWindow):
         for tab in list(_TABS.values()):
             if tab is not current and tab.screen_on():
                 tab.screen_off_by_window()           # another tab shown: the player of the hidden one goes back
+        if isinstance(current, Tab) and current.pending is not None:
+            current.load_pending()                   # (v5.44.227) a tab opened again at the start: its page now
         if current is not None:
             self._show_title(current)
         self._ways(current)
@@ -983,6 +1060,11 @@ class TabsWindow(QMainWindow):
         if not self.isFullScreen():
             _PLACE["geometry"] = self.saveGeometry()
             _PLACE["maximized"] = self.isMaximized()
+        if _WITH_PROGRAM:
+            self._remember()                     # (v5.44.227) the program closes: these tabs — at the next start
+        else:
+            from core import window_place
+            window_place.remember_tabs([])       # closed by the person: no tabs to open again
         for index in reversed(range(self.tabs.count())):
             tab = self.tabs.widget(index)
             if isinstance(tab, Tab):

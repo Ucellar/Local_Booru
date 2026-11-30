@@ -11,6 +11,11 @@ files go first.
 shown (the sample: the original, then the preview); a file server that names every file «octet-stream» — the first
 bytes say whether it is a picture; a refusal is written to the log once in a while per site (the page of a part of a
 сборка showed nothing and said nothing).
+
+(v5.44.204) A host that refuses the program's own request (HTTP 401/403, a page instead of a picture — a check for
+browsers) is asked once more by the window's browser (``core/site_browser.fetch_bytes``: the browser's cookies, its
+pass and its connection), for any site; a host that answered the browser so is asked by it first for the rest of the
+search (``GrabberSearch.media_via_browser``).
 """
 from __future__ import annotations
 
@@ -18,6 +23,7 @@ import hashlib
 import logging
 import threading
 from collections import defaultdict
+from io import BytesIO
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlparse
@@ -27,22 +33,32 @@ from .cards import VIDEO_EXTS, _ext_of
 _LOG = logging.getLogger("local_booru.grabber_media")
 
 PREVIEW_MAX = 6 * 1024 * 1024
+PREVIEW_MAX_PIXELS = 16_000_000
 SAMPLE_MAX = 60 * 1024 * 1024
 PREVIEW_BUDGET = 18.0
 PREVIEW_TIMEOUT = 6.0
 PER_HOST = 6
+BROWSER_AT_ONCE = 2                   # pictures asked by the window's browser at a time (each is a page of its own)
+BROWSER_QUEUE_WAIT = 60.0             # a preview waits this long for its turn in the window's browser
 TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/avif": "avif",
          "image/bmp": "bmp", "video/mp4": "mp4", "video/webm": "webm"}
+PICTURE_FORMATS = {"image/jpeg": "JPEG", "image/png": "PNG", "image/gif": "GIF", "image/webp": "WEBP",
+                   "image/avif": "AVIF", "image/bmp": "BMP"}
 _SLOTS: dict = defaultdict(lambda: threading.BoundedSemaphore(PER_HOST))
 _SLOTS_LOCK = threading.Lock()
+_BROWSER_SLOTS = threading.BoundedSemaphore(BROWSER_AT_ONCE)
 _PRUNE_LOCK = threading.Lock()
 _STATE: dict = {"total": None}            # bytes in the cache, counted at the first write of a run
 
 
 class MediaError(Exception):
-    def __init__(self, status: int, message: str):
+    """``refused`` — the host answered, but not to the program (401/403, a page instead of the picture): its browser
+    may be let in."""
+
+    def __init__(self, status: int, message: str, *, refused: bool = False):
         super().__init__(message)
         self.status = status
+        self.refused = refused
 
 
 def cache_dir() -> Path:
@@ -72,7 +88,7 @@ def _cached(url: str, limit: int, still: bool) -> tuple[bytes, str] | None:
         except OSError:
             continue
         ctype = _sniffed(data[:128])
-        if len(data) > limit or not ctype or still and ctype.startswith("video/"):
+        if len(data) > limit or not ctype or still and not _decodable_preview(data, ctype):
             continue
         try:
             path.touch()                       # the oldest unused go first
@@ -167,17 +183,49 @@ def media(search, key: str, variant: str) -> tuple[bytes, str]:
     still = variant == "preview"
     tries = _tries(card, "preview" if still else "sample")
     if not tries:
-        raise MediaError(404, "у поста нет картинки для показа")
+        raise MediaError(404, "сайт не указал ссылку на подходящую картинку")
     deadline = monotonic() + PREVIEW_BUDGET if still else None
+    by_browser = getattr(search, "media_via_browser", None)       # hosts that let in only the browser, this search
     first = None
     for item, url, limit in tries:
+        referer = item.get("url") or f"https://{item['site']}/"
+        host = (urlparse(url).hostname or "").lower()
+        browser_first = by_browser is not None and host in by_browser
         try:
-            return fetch_picture(search.http, item["site"], url, item.get("url") or f"https://{item['site']}/",
-                                 search.settings, limit=limit, deadline=deadline)
+            return fetch_picture(search.http, item["site"], url, referer, search.settings, limit=limit,
+                                 deadline=deadline, via_browser=browser_first)
         except MediaError as exc:
+            if (exc.refused and not browser_first and by_browser is not None and _browser_may_ask(item["site"], host)
+                    and window_browser()):
+                try:
+                    found = fetch_picture(search.http, item["site"], url, referer, search.settings, limit=limit,
+                                          deadline=deadline, via_browser=True)
+                except MediaError as again:
+                    exc = MediaError(again.status, f"{exc}; браузер окна: {again}", refused=again.refused)
+                else:
+                    by_browser.add(host)
+                    return found
             first = first or exc
             _note_refusal(str(item.get("site") or "?"), exc)
     raise first
+
+
+def _browser_may_ask(site: str, host: str) -> bool:
+    """The window's browser carries the person's cookies of every site: it is asked only for the card's own site (its
+    servers: «cdn.donmai.us» of «danbooru.donmai.us»), never for an address on another site a post named, and never for
+    e621's or Danbooru's servers (their rules for programs: never a browser's User-Agent — CLAUDE.md, rule 18)."""
+    from core import site_agent, site_browser
+    return (bool(host) and site_browser.site_of(host) == site_browser.site_of(site)
+            and not site_agent.is_own(host) and not site_agent.is_own(site))
+
+
+def window_browser() -> bool:
+    """The window's browser can be asked (the program's window is open, or a check gave its own)."""
+    from core import site_browser
+    if site_browser.BYTES is not None:
+        return True
+    from webui import service
+    return service.bridge() is not None
 
 
 _NOTED: dict = {}                       # host -> time.monotonic() its refusal was last written to the log
@@ -221,16 +269,71 @@ def _sniffed(head: bytes) -> str:
     return ""
 
 
+def _decodable_preview(data: bytes, ctype: str) -> bool:
+    from PIL import Image
+
+    fmt = PICTURE_FORMATS.get(ctype)
+    if not fmt:
+        return False
+    try:
+        with Image.open(BytesIO(data), formats=[fmt]) as image:
+            if image.width * image.height > PREVIEW_MAX_PIXELS:
+                return False
+            # Test the first frame. Serve the original bytes so animations keep playing.
+            image.load()
+    except (Image.DecompressionBombError, OSError, SyntaxError, ValueError, EOFError, OverflowError):
+        return False
+    return True
+
+
 def fetch_picture(http, site: str, url: str, referer: str, settings: dict, *, limit: int = PREVIEW_MAX,
-                  deadline: float | None = None) -> tuple[bytes, str]:
+                  deadline: float | None = None, via_browser: bool = False) -> tuple[bytes, str]:
     """(bytes, content type) of a site's picture (an address the site gave — never one from a page), from the cache or
-    with the site's session (``http`` — the parser's client) and the post's page as the Referer."""
+    with the site's session (``http`` — the parser's client) and the post's page as the Referer; ``via_browser`` —
+    asked by the window's browser instead (:func:`_through_browser`)."""
     hit = _cached(url, limit, deadline is not None)
     if hit is not None:
         return hit
-    data, ctype = _download(http, site, url, referer, limit, deadline)
+    if via_browser:
+        data, ctype = _through_browser(url, referer, limit, still=deadline is not None)
+    else:
+        data, ctype = _download(http, site, url, referer, limit, deadline)
     _store(url, data, ctype, settings)
     return data, ctype
+
+
+def _through_browser(url: str, referer: str, limit: int, *, still: bool) -> tuple[bytes, str]:
+    """A picture asked by the window's browser (its cookies and connection): for a host whose check for browsers lets
+    in nothing but the browser.  The same checks of the answer as :func:`_download`."""
+    from core import site_browser
+    from core.network import PermanentlyDisabledHostError, assert_url_allowed
+    try:
+        assert_url_allowed(url)
+    except PermanentlyDisabledHostError as exc:
+        raise MediaError(403, str(exc)) from exc
+    host = (urlparse(url).hostname or "").lower()
+    if not _BROWSER_SLOTS.acquire(timeout=BROWSER_QUEUE_WAIT):
+        raise MediaError(503, "браузер окна занят другими картинками")
+    try:
+        status, data, ctype = site_browser.fetch_bytes(url, referer, limit)
+    except site_browser.BrowserError as exc:
+        raise MediaError(502, str(exc)) from exc
+    finally:
+        _BROWSER_SLOTS.release()
+    if status in (401, 403):
+        raise MediaError(403, f"{host} не отдал картинку и браузеру окна (HTTP {status})", refused=True)
+    if not 200 <= status < 300:
+        raise MediaError(502, f"{host} ответил браузеру окна {status or 'без статуса'}")
+    if len(data) > limit:
+        raise MediaError(502, "файл слишком большой для просмотра")
+    kind = _sniffed(data[:128])
+    if str(ctype or "").split(";")[0].strip().lower() in ("text/html", "application/xhtml+xml") and not kind:
+        raise MediaError(502, "Сайт вернул браузеру окна страницу вместо изображения", refused=True)
+    if not kind or still and kind.startswith("video/"):
+        raise MediaError(502, f"{host} прислал браузеру окна не картинку для показа")
+    if still and not _decodable_preview(data, kind):
+        raise MediaError(502, f"{host}: не удалось прочитать превью")
+    return data, kind
 
 
 def _download(http, site: str, url: str, referer: str, limit: int, deadline: float | None) -> tuple[bytes, str]:
@@ -252,19 +355,26 @@ def _download(http, site: str, url: str, referer: str, limit: int, deadline: flo
             if remaining <= 0:
                 raise MediaError(504, "время загрузки превью истекло")
             timeout = (min(PREVIEW_TIMEOUT, remaining),) * 2
+        from core import site_agent
         session = http.session(site)
+        headers = {"Referer": referer, "Accept": "image/avif,image/webp,image/*,video/*;q=0.9,*/*;q=0.5"}
+        if site_agent.is_own(site) and site_agent.family(site) != site_agent.family(host):
+            headers["User-Agent"] = site_agent.PRODUCT
         try:
-            response = session.get(url, headers={"Referer": referer,
-                                                 "Accept": "image/avif,image/webp,image/*,video/*;q=0.9,*/*;q=0.5"},
-                                   timeout=timeout, stream=True)
+            response = session.get(url, headers=headers, timeout=timeout, stream=True)
         except requests.RequestException as exc:
             raise MediaError(502, f"{host}: нет ответа ({type(exc).__name__})") from exc
         try:
+            if response.status_code in (401, 403):
+                raise MediaError(403, f"{host} ограничил доступ к картинке (HTTP {response.status_code})",
+                                 refused=True)
             if response.status_code >= 400:
                 raise MediaError(502, f"{host} ответил {response.status_code}")
             ctype = str(response.headers.get("content-type") or "").split(";")[0].strip().lower()
             if ctype == "image/jpg":
                 ctype = "image/jpeg"
+            if ctype in ("text/html", "application/xhtml+xml"):
+                raise MediaError(502, "Сайт вернул страницу вместо изображения", refused=True)
             if ctype not in TYPES and ctype not in _UNNAMED:
                 raise MediaError(502, f"{host} прислал не картинку ({ctype or 'без типа'})")
             if deadline is not None and ctype.startswith("video/"):
@@ -289,6 +399,11 @@ def _download(http, site: str, url: str, referer: str, limit: int, deadline: flo
             ctype = _sniffed(data[:128])
             if not ctype or deadline is not None and ctype.startswith("video/"):
                 raise MediaError(502, f"{host} прислал не картинку для показа")
+            if deadline is not None:
+                if monotonic() >= deadline:
+                    raise MediaError(504, "время загрузки превью истекло")
+                if not _decodable_preview(data, ctype):
+                    raise MediaError(502, f"{host}: не удалось прочитать превью")
             return data, ctype
         except requests.RequestException as exc:
             raise MediaError(502, f"{host}: связь оборвалась ({type(exc).__name__})") from exc

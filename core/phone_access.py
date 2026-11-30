@@ -221,7 +221,9 @@ def _relay(settings: dict, headers, peer: str) -> "str | None":
     return "ok" if phone_devices.check(phone_devices.cookie_of(headers)) else "pair"
 
 
-OPEN_TO_PAIR = ("/m/pair", "/m/manifest.webmanifest", "/m/sw.js", "/m/offline", "/m/alive")
+OPEN_TO_PAIR = ("/m/pair", "/m/manifest.webmanifest", "/m/sw.js", "/m/offline", "/m/alive",
+                "/m/taken")       # (v5.44.234) «С собой»: an empty frame (the phone's own memory fills it), kept by
+#                                   the worker beside «Компьютер не отвечает» — asked when the worker is installed
 
 
 def open_to_pair(path: str) -> bool:

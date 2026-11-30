@@ -143,16 +143,23 @@ class Scheduler:
         kinds = self._adapters.values()
         if any(adapter.legacy_busy() for adapter in kinds):
             return
-        if any((task := page_jobs.current(adapter.task_kind)) is not None and task.running for adapter in kinds):
+        # (v5.44.216) the program's own work (the round of new chapters — it waits for the person to leave the
+        # computer) holds no download of another kind: «Запускается» stood for an hour behind it (owner, 25.11.2026)
+        if any((task := page_jobs.current(adapter.task_kind)) is not None and task.running
+               and not getattr(task, "background", False) for adapter in kinds):
             return
-        if self._active is None:
-            if not self._commit(self._next[0], self._next[1:], self._later):
-                return
-        entry = self._active
+        entry = self._active if self._active is not None else self._next[0]
         adapter = self._adapters.get(entry.kind)
         if adapter is None:
             self._error = "Неизвестный тип загрузки в очереди"
             return
+        own = page_jobs.current(adapter.task_kind)
+        if own is not None and own.running:
+            return                               # the round of its own kind: it gives way (``pending``), its end kicks
+        if self._active is None:
+            if not self._commit(self._next[0], self._next[1:], self._later):
+                return
+            entry = self._active
 
         started_work = entry.work
 
@@ -280,6 +287,13 @@ class Scheduler:
                     "later": [self._view(entry, "later") for entry in self._later],
                     "switching": worker is not None and worker is not self._active}
 
+    def pending(self, kind: str) -> bool:
+        """(v5.44.216) A download of ``kind`` asked for and not begun yet: the first one, held back by the program's own
+        work of that kind (the round of new chapters gives way to it), or one waiting after it."""
+        with self._lock:
+            first = self._active if self._active is not None and self._active is not self._worker_entry() else None
+            return any(entry.kind == kind for entry in ([first] if first is not None else []) + self._next)
+
     def waiting(self, kind: str) -> list[tuple[dict, dict]]:
         """Native source pages need their queue ids, plus the original options when adding to the same title."""
         with self._lock:
@@ -294,14 +308,18 @@ class Scheduler:
                 task.download_handover = any(entry is item for item in (*self._next, *self._later))
                 task.stop()
 
-    def move(self, wanted: str, lane: str, before: str | None, revision: int) -> bool:
+    def move(self, wanted: str, lane: str, before: str | None, revision: int, source: str | None = None) -> bool:
         with self._lock:
-            if not self._enabled or revision != self._revision or lane not in ("active", "next", "later"):
+            if not self._enabled or (source is None and revision != self._revision) or lane not in ("active", "next", "later"):
                 return False
             entry = next((item for item in (self._active, *self._next, *self._later)
                           if item is not None and item.id == wanted), None)
             if entry is None or (lane == "later" and entry.record is None):
                 return False
+            # Source and anchor are validated under the lock, even across unrelated revisions.
+            if source is not None and source != ("active" if entry is self._active else
+                                                  "next" if entry in self._next else "later"):
+                return lane == "active" and entry is self._active and before is None
             active, queued, postponed = self._active, list(self._next), list(self._later)
             destination = queued if lane == "next" else postponed
             if before is not None and (lane == "active" or not any(item.id == before for item in destination)):
@@ -419,8 +437,12 @@ def waiting(kind: str) -> list[tuple[dict, dict]]:
     return manager().waiting(kind) if _INSTANCE is not None else []
 
 
-def move(wanted: str, lane: str, before: str | None, revision: int) -> bool:
-    return manager().move(wanted, lane, before, revision)
+def pending(kind: str) -> bool:
+    return manager().pending(kind) if _INSTANCE is not None else False
+
+
+def move(wanted: str, lane: str, before: str | None, revision: int, source: str | None = None) -> bool:
+    return manager().move(wanted, lane, before, revision, source)
 
 
 def remove(wanted: str, *, waiting_kind: str | None = None) -> bool:

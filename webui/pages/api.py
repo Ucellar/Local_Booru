@@ -16,6 +16,7 @@ TROUBLES = ("short", "error", "splice", "format", "gave_up")
 def register(router) -> None:
     router.add("GET", r"/api/autocomplete", autocomplete)
     router.add("POST", r"/api/prefs", save_prefs)
+    router.add("POST", r"/api/release/later", release_later)        # (v5.44.230) «Позже» of «Вышла новая версия»
     router.add("POST", r"/api/app/(?P<name>[a-z-]+)", app_request)
     router.add("POST", r"/api/post/(?P<id>\d+)/favorite", favorite)
     router.add("POST", r"/api/post/(?P<id>\d+)/rating", rating)
@@ -195,11 +196,14 @@ def _app_payload(req: Request, name: str):
     if name == "video":
         return _video_payload(req, body)
     if name == "video_screen":
-        return {"on": body.get("on") is True}, None
+        # ``own``: the player on the whole screen is the program's own (the window may draw its picture itself)
+        return {"on": body.get("on") is True, "own": body.get("own") is True}, None
     return {}, None
 
 
-VIDEO_COMMANDS = ("toggle", "play", "pause", "seek", "volume", "mute", "size", "stop", "audio", "subtitle")
+VIDEO_COMMANDS = ("toggle", "play", "pause", "seek", "volume", "mute", "size", "stop", "audio", "subtitle",
+                  "rate")                # (v5.44.228) the speed of the play
+RATE_MIN, RATE_MAX = 0.25, 3.0           # what the player is asked for (the page offers 0.5 … 2)
 _PLAYS: dict = {}                    # the token of an episode's play -> its series (its choice of tracks is kept)
 _PLAYS_LOCK = threading.Lock()
 _SUBTITLE = re.compile(r"-1|[0-9]{1,3}|x[0-9]{1,3}")
@@ -289,6 +293,8 @@ def _video_payload(req: Request, body: dict):
         payload["value"] = int(number("value", 0, 100, 50))
     elif cmd == "mute":
         payload["value"] = bool(body.get("value"))
+    elif cmd == "rate":
+        payload["value"] = number("value", RATE_MIN, RATE_MAX, 1.0)
     elif cmd == "size":
         payload["w"], payload["h"] = int(number("w", 16, 4096, 960)), int(number("h", 16, 4096, 540))
     elif cmd in ("audio", "subtitle"):
@@ -351,6 +357,16 @@ def _row(req: Request):
     with db(req.settings, readonly=True) as con:
         row = con.execute("SELECT id, path, deleted, lifecycle FROM images WHERE id=?", (int(req.params["id"]),)).fetchone()
     return dict(row) if row else None
+
+
+def release_later(req: Request) -> Response:
+    """(v5.44.230) «Позже»: the release named is not offered again (``core/release_check``)."""
+    from core import release_check
+    release = release_check.version_of(req.json().get("release"))
+    if not release:
+        return Response.json({"ok": False, "error": "Не названа версия"}, 400)
+    release_check.later(release)
+    return Response.json({"ok": True})
 
 
 def favorite(req: Request) -> Response:

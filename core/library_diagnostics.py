@@ -21,7 +21,7 @@ from core.database.connection import db, db_path
 from core.paths import ERROR_LOG_FILE, LOGS_DIR, SETTINGS_DIR, CACHE_DIR
 from core.source_protection import source_root, output_root, recent_blocked_events
 from core.redaction import sanitize_object, sanitize_text
-from core.media_utils import MEDIA_EXTS
+from core.media_utils import SOURCE_MEDIA_EXTS
 
 _LOG = logging.getLogger("local_booru.library_diagnostics")
 
@@ -475,7 +475,7 @@ def audit_library(settings: dict, *, verify_files: bool = False, progress: Calla
                         if not fp.is_file():
                             continue
                         source_audit["source_files"] += 1
-                        if fp.suffix.lower() in MEDIA_EXTS:
+                        if fp.suffix.lower() in SOURCE_MEDIA_EXTS:
                             source_audit["source_media_files"] += 1
                     except Exception:
                         continue

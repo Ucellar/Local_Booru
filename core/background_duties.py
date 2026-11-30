@@ -39,6 +39,8 @@
   (v5.44.151) and, as «фото или рисунок», only while nobody is at the computer — no key and no mouse for
   ``QUIET_AFTER`` seconds (``maintenance_coordinator.person_idle_seconds``), stopped the moment the person is back,
   tried again ``HEAVY_AGAIN`` seconds later: the owner — «при открытии сериалов скачаных проц долбится в 100%»;
+  (v5.44.225) while he is there, a video plays or a download goes on — only the episode he has opened and the next
+  two (``video_skips.now_round``), not the files the download has still to write;
 - every minute: the tags' categories by what most sites say (``tag_consensus``, v5.44.49): once after the upgrade
   every tag (the library had kept the first category anyone gave a tag — «female» a character on every card), then the
   tags whose sites' answers may have changed it (8 seconds at most a round); not while «Обслуживание» has the library,
@@ -103,6 +105,7 @@ INTERVALS = {                        # seconds between the runs of each duty
     "e621_export": 10 * 60,
     "tag_categories": 60,
     "manhwa": 10 * 60,
+    "video_follow": 10 * 60,
     "phone": 10 * 60,
     "manga_archive": 10 * 60,
     "comic_manga": 5 * 60,
@@ -113,7 +116,7 @@ INTERVALS = {                        # seconds between the runs of each duty
 FIRST_RUN = {"lifecycle": 1.5, "subscriptions": 60, "checkpoint": 30, "stalls": 60, "visual": 45,
              "durations": 20, "site_posts": 75, "card_sets": 25, "originals": 150,
              "skips": 90, "e621_export": 60, "tag_categories": 15, "manhwa": 120,
-             "phone": 8, "manga_archive": 240, "comic_manga": 200, "favorites": 90,
+             "video_follow": 130, "phone": 8, "manga_archive": 240, "comic_manga": 200, "favorites": 90,
              "libraries": 12, "base": 2}        # seconds after the start
 VISUAL_AGAIN = 30                    # seconds to the next round of «фото или рисунок» when the last one was cut short
 DURATIONS_AGAIN = 5                  # seconds to the next round of video lengths when cards are still waiting
@@ -189,6 +192,7 @@ class BackgroundDuties:
         self._thread: threading.Thread | None = None
         self._checkpoint_at = 0.0
         self._stalls_said: dict = {}
+        self._nomatch_cursor = 0
         self._next_in: dict = {}         # duty -> seconds to its next run, when a run asked for one sooner
         self.last_runs: dict = {}        # duty -> time.time() of its last run that did not fail
         self.started_jobs: list = []     # ids of the subscription checks started here
@@ -357,6 +361,9 @@ class BackgroundDuties:
         if self._stopping() or writes_blocked() or _library_taken():
             return
         from core import site_posts
+        from core.nomatch_db import promote_verified_nomatches
+        self._nomatch_cursor = promote_verified_nomatches(settings, self._nomatch_cursor,
+                                                           stop_check=lambda: self._stopping() or _library_taken())
         result = site_posts.backfill(settings, stop_check=lambda: self._stopping() or _library_taken())
         if result.get("asked"):
             said("site_posts", f"спрошено постов — {result['asked']}, записано — {result['written']}")
@@ -387,13 +394,20 @@ class BackgroundDuties:
     def _skips(self, settings: dict) -> None:
         """The openings and endings of series' new episodes, by their sound and pictures (``core/video_skips``); not
         while a video plays in the window or a download writes the series folders, stopped at the exit;
-        (v5.44.151) nor while the person is at the computer — stopped the moment a key or the mouse is touched."""
-        if self._stopping() or _watching() or _downloading():
-            return
-        if _person_here():
-            self._next_in["skips"] = HEAVY_AGAIN
+        (v5.44.151) nor while the person is at the computer — stopped the moment a key or the mouse is touched.
+        (v5.44.225) Meanwhile only the episode he has opened and the next two (``video_skips.now_round``; not the
+        files a download has still to write): he watched the new episodes as they were downloaded, and none of them
+        had been looked at («опенинги … вообще перестали определяться»)."""
+        if self._stopping():
             return
         from core import video_skips
+        if _watching() or _person_here() or _downloading():
+            result = video_skips.now_round(settings, stop=self._stopping)
+            if result.get("done"):
+                _LOG.info("openings and endings: %d episode(s) the person has opened looked at%s", result["done"],
+                          ", more to come" if result.get("more") else "")
+            self._next_in["skips"] = SKIPS_AGAIN if result.get("more") else HEAVY_AGAIN
+            return
         result = video_skips.background_round(
             settings, stop=lambda: self._stopping() or _watching() or _downloading() or _person_here())
         if result.get("done"):
@@ -455,6 +469,13 @@ class BackgroundDuties:
             _LOG.info("manhwa: the round of new chapters started")
         finally:
             _waiting("manhwa", waits_now)
+
+    def _video_follow(self, settings: dict) -> None:
+        if self._stopping() or person_busy():
+            return
+        from webui.pages import video_get
+
+        video_get.queue_follow_due(settings)
 
     def _manga_archive(self, settings: dict) -> None:
         """(v5.44.81) «Из архива» by itself: a round of a few titles, as a page task of its own."""
@@ -564,7 +585,10 @@ def read_libraries(settings: dict, stop: Callable[[], bool] | None = None) -> di
             began = time.monotonic()
             found = library.items(root)
             took[name] = round(time.monotonic() - began, 2)
-            _LOG.info("the folder of %s read at the start: %d title(s) in %.1f s", name, len(found), took[name])
+            # (v5.44.228) manga and manhwa: the titles as they were read last time, at once (core/library_cache) —
+            # the folder itself is read by the library's own thread, which says how long it took
+            kept = " (as read last time; the folder is being read again)" if getattr(library, "from_kept", False) else ""
+            _LOG.info("the folder of %s read at the start: %d title(s) in %.1f s%s", name, len(found), took[name], kept)
         except Exception as exc:  # noqa: BLE001 - a disk that is not there: its page says so when it is opened
             _LOG.info("the folder of %s not read at the start: %s: %s", name, type(exc).__name__, exc)
     return took
@@ -609,11 +633,11 @@ def start_round(live: Callable[[], dict], *, stopping: Callable[[], bool] | None
             return manhwa_download.watch_round(dict(live() or {}), say=say,
                                                stop_check=lambda: stop_check() or stopping(),
                                                closing=stopping, here=None if asked else person_busy,
-                                               give_way=None if asked else manhwa_queue.waiting)
+                                               give_way=None if asked else manhwa_queue.waiting, force=asked)
         finally:
             if not stop_check():                           # (v5.44.74) a download asked meanwhile — now
                 manhwa_queue.next_soon()
-    return page_jobs.start(manhwa_download.TASK, ROUND_LABEL, run)
+    return page_jobs.start(manhwa_download.TASK, ROUND_LABEL, run, background=True)
 
 
 def _downloading() -> bool:

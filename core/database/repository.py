@@ -207,7 +207,8 @@ def _collapse_sets(settings, sql, args, query, source, bucket, extra_where, extr
 
 # What a card's row of a list carries (``_item_from_row``), and the joins it and the order of a list need.
 _ROW_SELECT = (
-    "i.*, COALESCE(fi.presence_status,'unknown') AS file_presence_status, "
+    "i.*, vd.title AS video_download_title, vd.poster_key AS video_download_poster, "
+    "COALESCE(fi.presence_status,'unknown') AS file_presence_status, "
     "COALESCE(fi.root_status,'unknown') AS file_presence_root_status, "
     "COALESCE(fi.root_path,'') AS file_presence_root_path, "
     "COALESCE(fi.last_error,'') AS file_presence_error, "
@@ -218,7 +219,8 @@ _ROW_SELECT = (
     "COALESCE(gf.completion_status,'unknown') AS family_completion_status, "
     "COALESCE(gf.sort_anchor,0) AS family_sort_anchor"
 )
-_FILE_JOIN = "LEFT JOIN image_file_integrity fi ON fi.image_id=i.id AND fi.checked_path=i.path "
+_FILE_JOIN = ("LEFT JOIN image_file_integrity fi ON fi.image_id=i.id AND fi.checked_path=i.path "
+              "LEFT JOIN video_download_cards vd ON vd.image_id=i.id ")
 _FAMILY_JOIN = (
     "LEFT JOIN media_family_items gfi ON gfi.image_id=i.id AND gfi.family_id=("
     " SELECT mfi2.family_id FROM media_family_items mfi2 "
@@ -377,6 +379,8 @@ def _item_from_row(row, load_details=False):
         "sources": [],
         "source_hosts": [],
         "is_video": bool(row["is_video"]),
+        "video_download_title": row["video_download_title"],
+        "video_download_poster": row["video_download_poster"] or "",
         "mtime_ns": int(row["mtime_ns"] or 0),
         "bucket": row["bucket"],
         "size_bytes": int(row["size_bytes"] or 0),

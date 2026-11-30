@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
 import json
 import time
 import re
@@ -77,7 +78,7 @@ def _ensure_image(con, media_path, status="", original_path="", hash_md5=None, l
     initial_lifecycle = str(lifecycle or "archive")
     # A video's length (the gallery leaves the long ones to the tab «Видео»): read with its size from its headers.
     duration = 0.0
-    if p.suffix.lower() in VIDEO_EXTS or p.suffix.lower() == ".m4v":
+    if p.suffix.lower() in VIDEO_EXTS:
         from core.video_probe import duration_for_db
         duration = duration_for_db(p) if p.exists() else 0.0
     con.execute("""
@@ -516,6 +517,33 @@ def drop_unused_sources(con, source_ids) -> None:
             "AND NOT EXISTS (SELECT 1 FROM image_source_roles x WHERE x.source_id=sources.id)", part)
 
 
+_KEEP_DOWNLOAD_CARD = """
+    ON CONFLICT(image_id) DO UPDATE SET
+        title=CASE WHEN title='' THEN excluded.title ELSE title END,
+        poster_key=CASE WHEN poster IS NULL THEN excluded.poster_key ELSE poster_key END,
+        poster_type=CASE WHEN poster IS NULL THEN excluded.poster_type ELSE poster_type END,
+        poster=COALESCE(poster, excluded.poster)
+    WHERE (title='' AND excluded.title<>'') OR (poster IS NULL AND excluded.poster IS NOT NULL)
+"""
+
+
+def mark_video_download_card(settings, image_id: int, title: str = "", poster_key: str = "", *,
+                             expected_md5: str = "") -> None:
+    """Keep a single-video download on the video shelf, with the first known title and cover."""
+    from core.video_probe import is_video_name
+    from core.video_download_covers import picture
+    saved = picture(key=poster_key) if poster_key else None
+    poster, poster_type = saved or (None, "")
+    version = hashlib.sha256(poster).hexdigest() if poster else ""
+    with db(settings, write=True) as con:
+        card = con.execute("SELECT path,hash_md5 FROM images WHERE id=? AND deleted=0", (int(image_id),)).fetchone()
+        if (card is None or not is_video_name(card["path"]) or
+                (expected_md5 and expected_md5.lower() != str(card["hash_md5"] or "").lower())):
+            raise ValueError("Карточка видео изменилась во время загрузки")
+        con.execute("INSERT INTO video_download_cards(image_id,title,poster_key,poster_type,poster) VALUES(?,?,?,?,?) "
+                    + _KEEP_DOWNLOAD_CARD, (int(image_id), str(title or "").strip(), version, poster_type, poster))
+
+
 def merge_card_metadata(con, keep_id: int, other_id: int) -> None:
     """Move what is known about card ``other_id`` onto ``keep_id`` (duplicate merge, restore).
 
@@ -526,6 +554,9 @@ def merge_card_metadata(con, keep_id: int, other_id: int) -> None:
     keep_id, other_id = int(keep_id), int(other_id)
     if keep_id == other_id:
         return
+    con.execute("INSERT INTO video_download_cards(image_id,title,poster_key,poster_type,poster) "
+                "SELECT ?,title,poster_key,poster_type,poster FROM video_download_cards WHERE image_id=? "
+                + _KEEP_DOWNLOAD_CARD, (keep_id, other_id))
     def host_key(sql_host: str) -> str:
         return f"REPLACE(LOWER({sql_host}),'www.','')"
     con.execute("INSERT OR IGNORE INTO image_sources(image_id,source_id) SELECT ?,source_id FROM image_sources WHERE image_id=?",
@@ -852,7 +883,7 @@ def _post_set_for_untracked_tags(groups, post_url: str, source_text: str, method
 
 def upsert_media_metadata(settings, media_path, tags=None, groups=None, source_text="", status="tagged", original_path="", hash_md5=None, raw=None, post_url="", file_url="", site="", merge_existing=False, lifecycle=None, inbox_until=0, import_origin="", source_tag_groups=None, site_posts=None):
     suffix = Path(media_path).suffix.lower()
-    if suffix in VIDEO_EXTS or suffix == ".m4v":
+    if suffix in VIDEO_EXTS:
         # a video's length and size are read before the base is taken for writing (kept for ``_ensure_image``)
         from core.video_probe import probe
         probe(media_path)

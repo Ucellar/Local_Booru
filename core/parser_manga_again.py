@@ -150,7 +150,10 @@ def recheck(settings: dict, key: str) -> dict:
                 rec.pop("hand", None)
             was = PM.MANGA if kept.get("hand") == PM.MANGA else rec.get("state")
             # (v5.44.170) ``wide``: his word about this one folder — the sites of the window's browser are asked too
+            late = (rec.get(AGAIN) or {}).get("late") or rec.get("late") or {}
             rec[AGAIN] = {**_mark(rec, ALL_STEPS, now), "state": str(was or ""), "wide": True}
+            if late.get("eh_hits"):
+                rec[AGAIN]["late"] = late
             rec.pop(SAID, None)
             count += 1
         return count
@@ -423,10 +426,13 @@ def look_again(settings: dict, asker, cand: "MD.Candidate", work: "MD.Work", *, 
         return _linked(settings, asker, cand, work, rec, mark, say=say, stop_check=stop_check, deadline=deadline)
     steps = tuple(step for step in PM.STEPS if step in (mark.get("steps") or PM.STEPS))
     memo: dict = {"wide": bool(mark.get("wide"))}
+    kept = mark
+    if "late" not in mark and (rec.get("late") or {}).get("eh_hits"):
+        kept = {**mark, "late": rec["late"]}
     verdict = None
     try:
         for step in steps:
-            verdict = PM.check_work(asker, cand, work, steps=(step,), memo=memo, later_not=True, kept=mark)
+            verdict = PM.check_work(asker, cand, work, steps=(step,), memo=memo, later_not=True, kept=kept)
             if verdict is not None or asker.stopped():
                 break
     except PM.Pace as pace:

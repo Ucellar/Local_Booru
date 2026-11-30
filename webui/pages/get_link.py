@@ -53,11 +53,13 @@ def classify(text: str, settings: dict, now: str | None = None) -> dict:
     from webui import content_mode
     from webui.pages import get_hub
     from webui.pages.phone_get import first_link
-    text = str(text or "").strip()[:MAX_TEXT]
+    text = str(text or "").strip()
     if not text:
         return {"error": "Вставьте ссылку или напишите название"}
     sfw = (now or content_mode.mode()) == "sfw"
-    link = first_link(text)
+    # A signed video URL can be longer than a text search. Splitting its query changes the file being requested.
+    link = first_link(text) if text.lower().startswith(("http://", "https://")) else first_link(text[:MAX_TEXT])
+    text = text[:MAX_TEXT]
     numbers, bad = manga_download.gallery_ids(text)
     if (bad or not numbers) and link:                    # a gallery's link among words
         numbers, bad = manga_download.gallery_ids(link)
@@ -90,7 +92,11 @@ def classify(text: str, settings: dict, now: str | None = None) -> dict:
                 return {"error": "Это пост booru-сайта — его скачивает «Галерея (booru)», а она скрыта в режиме "
                                  "«SFW». «Показать всё» — и она есть.", "sfw": True, "label": "Галерея (booru)"}
             return {"kind": "booru", "go": get_hub.address("gallery", link), "url": link, "label": "Галерея (booru)"}
-        return {"kind": "video", "url": link, "label": "Видео"}
+        from core.video_download import restorable_address
+        answer = {"kind": "video", "url": link, "label": "Видео"}
+        if not restorable_address(link) or "#" in link:
+            answer["transient"] = True
+        return answer
     words = " ".join(text.split())
     if _OTHER_LINK.fullmatch(words):                # (v5.44.122) ftp://…, magnet-like: not a name to look for
         return {"error": "Это ссылка не на страницу сайта — нужна ссылка, которая начинается с https:// или http://, "
@@ -125,10 +131,8 @@ def page(req: Request) -> Response:
         return Response.redirect(T.address_for(link, req.settings, branch=req.arg("b").strip()))
     adult = content_mode.shows(True)
     merge = bool(req.settings.get("video_dub_merge", True))
-    from webui.pages.manhwa_get import hint_sites
-    sites, adult_sites = hint_sites(adult)           # (v5.44.116) the hints' sites — the server's lists, for the script
     body = (f'<div class="gl" id="get-link" data-autofind="{"1" if at_once else ""}" data-adult="{"1" if adult else ""}"'
-            f' data-merge="{"1" if merge else ""}" data-sites="{esc(sites)}" data-adult-sites="{esc(adult_sites)}">'
+            f' data-merge="{"1" if merge else ""}">'
             f'<div class="gl-main">{_ask(req, asked, adult)}{_hits()}'
             f'<article class="gl-card" hidden aria-live="polite"></article></div>{_side()}</div>')
     return get_hub.frame(req, "Скачать по ссылке", body, part="link", kind="get-link", assets=("getlink",))
@@ -141,14 +145,16 @@ def _ask(req: Request, asked: str, adult: bool) -> str:
     only = " и ".join(manhwa_get.LINK_ONLY)
     kinds = [f'<li><b>Манга и манхва</b> — тайтл на {esc(sites)}; по названию ищется сразу на всех, кроме '
              f'{esc(only)}</li>',
-             f'<li><b>Видео</b> — страница тайтла или серии ({esc(phone_get._video_sites(req.settings))}); сайт не '
-             f'пускает программу — его страница, сохранённая в браузере (Ctrl+S): <label class="gl-file"><input '
+             f'<li><b>Видео</b> — страница тайтла или серии ({esc(phone_get._video_sites(req.settings))}), прямая '
+             f'ссылка на видеофайл, поток HLS (.m3u8) или запись DASH (.mpd). Можно также открыть страницу тайтла, '
+             f'сохранённую в браузере (Ctrl+S). <label class="gl-file"><input '
              f'class="gl-vh" type="file" accept=".html,.htm,.mhtml,.mht,.zip" data-saved-page="1"><span '
              f'class="gl-btn quiet small">Выбрать сохранённую страницу</span></label></li>']
     if adult:
         kinds.append(f"<li><b>Хентай</b> — галерея nhentai (ссылка или номер, можно несколько) и тайтл на "
                      f"{esc(adult_sites)}</li>")
         kinds.append('<li><b>Посты booru-сайтов</b> — откроются в «Галерея (booru)»</li>')
+    tag_search = '<p><a href="/grab">Искать по тегам и сайтам</a></p>' if adult else ""
     return f"""<section class="gl-ask" aria-labelledby="gl-title">
   <h1 id="gl-title">Скачать по ссылке</h1>
   <p class="gl-lead">Манга, манхва, хентай или видео — вставьте ссылку, программа сама поймёт, что это. Можно и
@@ -156,11 +162,12 @@ def _ask(req: Request, asked: str, adult: bool) -> str:
   <form class="gl-form" data-form="get-link" role="search">
     <label class="gl-vh" for="gl-field">Ссылка или название</label>
     <div class="gl-field">{LINK_ICON}<input id="gl-field" name="url" type="text" enterkeyhint="search" autocomplete="off"
-      spellcheck="false" placeholder="Ссылка на тайтл, серию или галерею — или название" value="{esc(asked)}">
+      spellcheck="false" placeholder="Ссылка или название" value="{esc(asked)}">
       <span class="gl-kind" hidden></span></div>
     <button type="submit" class="gl-go">Найти</button>
   </form>
   <div class="gl-step" role="status" aria-live="polite" hidden></div>
+  {tag_search}
   <details class="gl-help">
     <summary>Какие ссылки понимает программа</summary>
     <ul class="gl-kinds">{"".join(kinds)}</ul>

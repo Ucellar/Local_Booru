@@ -1,0 +1,28 @@
+/* Local Booru — «Мой список» (v5.44.232, webui/pages/mylist.py): the box of a title's page, the page of the list */
+.ml-box { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 10px 0 2px; font-size: 13px; }
+.ml-box[hidden] { display: none; }
+.ml-label { display: inline-flex; align-items: center; gap: 8px; color: var(--muted, #8a8a8a); }
+.ml-select { font: inherit; font-size: 13px; padding: 5px 26px 5px 9px; border-radius: 6px; cursor: pointer;
+  color: var(--text, #e8e8e8); background-color: var(--panel, #1c1c1c); border: 1px solid var(--border, var(--line, #3a3a3a));
+  max-width: 100%; }
+.ml-select:focus-visible { outline: 2px solid var(--accent, #6aa9ff); outline-offset: 1px; }
+.ml-on .ml-select { border-color: var(--accent, #6aa9ff); }
+.ml-said { color: var(--muted, #8a8a8a); font-size: 12px; min-height: 1em; }
+
+.ml-page .ml-head { font-size: 20px; margin: 4px 0 12px; }
+.ml-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 18px; }
+.ml-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px; font-size: 13px;
+  color: var(--text, #e8e8e8); text-decoration: none; border: 1px solid var(--border, var(--line, #3a3a3a)); }
+.ml-chip:hover { text-decoration: none; border-color: var(--accent, #6aa9ff); color: var(--text, #e8e8e8); }
+.ml-chip.on { background: var(--accent, #6aa9ff); border-color: var(--accent, #6aa9ff); color: var(--accent-ink, #fff); }
+.ml-count { font-size: 11px; opacity: 0.75; font-variant-numeric: tabular-nums; }
+.ml-tile { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.ml-tile .ml-select { width: 100%; font-size: 12px; padding: 4px 22px 4px 7px; }
+.ml-tile.ml-gone { opacity: 0.45; }
+.ml-tile .ml-said:empty { display: none; }
+
+/* the phone's page of the list (its frame has no .cat rules of the computer's width) */
+.m-body .ml-page { padding: 4px 12px 24px; }
+.m-body .ml-page .ml-head { display: none; }
+.m-body .ml-box { margin: 10px 0; font-size: 14px; }
+.m-body .ml-select { font-size: 14px; padding: 8px 28px 8px 10px; }

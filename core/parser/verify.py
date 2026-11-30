@@ -74,8 +74,10 @@ def remote_preview(ctx: ParserContext, url: str) -> tuple[str, float, str, bool]
         import imagehash
         from PIL import Image
 
-        from core.tagger.hashing import flat
-        with Image.open(io.BytesIO(data)) as img:
+        from core.tagger.hashing import STILL_DECODERS, flat, skip_big_dimensions
+        with STILL_DECODERS, Image.open(io.BytesIO(data)) as img:
+            if skip_big_dimensions(url, *img.size, ctx.settings):
+                return "", 0.0, "превью превышает предел мегапикселей", False
             img.seek(0)
             picture = img.convert("RGB")
             if flat(picture):

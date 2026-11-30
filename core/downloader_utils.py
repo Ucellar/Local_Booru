@@ -1,6 +1,7 @@
 """Shared download utilities used by both Grabber and Subscriptions."""
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from core.file_safety import atomic_write_bytes
@@ -153,7 +154,7 @@ def _correct_extension(data: bytes) -> str | None:
 
 # Session cache: host → session, reused within a subscription run
 _session_cache: dict[str, object] = {}
-_session_revisions: dict[str, str] = {}
+_session_revisions: dict[str, tuple] = {}
 
 
 def clear_session_cache():
@@ -167,6 +168,10 @@ def _get_or_create_session(host: str, settings: dict, log=None):
     from core.tagger.cookies_io import load_session_cookie_snapshot
     clean_host = _host(host)
     _cookies, _agent, revision = load_session_cookie_snapshot(clean_host, settings)
+    revision = (revision, settings.get('booru_route_mode'), settings.get('booru_proxy_port'),
+                settings.get('booru_route_first'), settings.get('booru_vless_profile'),
+                settings.get('booru_vless_profile_2'), settings.get('booru_vless_profile_3'),
+                settings.get('vless_subscription'))
     s = _session_cache.get(clean_host)
     if s is None or _session_revisions.get(clean_host) != revision:
         # A new browser handoff replaces the saved snapshot, including deletions/revocation.
@@ -367,6 +372,8 @@ def _session(host: str, settings: dict | None = None, log=None):
         s = get_session(settings=settings or {}, log_func=log, target_host=host)
         return s
     except Exception as e:
+        if (settings or {}).get("booru_route_mode") in ("always", "fallback"):
+            raise
         if log:
             log(f"  SESSION WARN: get_session failed ({e}), using plain session")
 
@@ -614,6 +621,15 @@ def _post_referrer(site: str, post: dict) -> str:
         return f"https://{host}/"
     if host in {"rule34.xxx", "rule34.us", "xbooru.com", "hypnohub.net"} or any(h in host for h in ["gelbooru", "realbooru", "tbib", "safebooru"]):
         return f"https://{host}/index.php?page=post&s=view&id={pid}"
+    if post.get("media_key"):
+        from core.parser.sites import post_page_url
+        from core.parser.sites.fapreactor import HOSTS as REACTOR_HOSTS, post_identity
+        if host in REACTOR_HOSTS:
+            page = str(post.get("post_url") or "")
+            identity = post_identity(page)
+            if identity and identity[1] == str(pid):
+                return page
+        return post_page_url(host, pid) or f"https://{host}/posts/{pid}"
     return f"https://{host}/posts/{pid}"
 
 
@@ -1110,15 +1126,24 @@ def download_post_file(
         except Exception:
             let_pass("core.downloader_utils.download_post_file#2")
 
+    from core.parser.sites.fapreactor import HOSTS as REACTOR_HOSTS
+    media_key = str(post.get("media_key") or "")
+    reactor_member = host in REACTOR_HOSTS and bool(re.fullmatch(r"[0-9a-f]{24}", media_key))
+
     last_error = ""
     try:
         headers = {"Referer": _post_referrer(site, post) or f"https://{host}/", "Accept": "image/avif,image/webp,image/apng,image/*,video/*,*/*;q=0.8"}
+        if reactor_member:
+            headers["Cookie"] = ""
         dest = None
         fname = ""
         raw = b""
         correct_ext = None
         for idx, file_url in enumerate(file_urls):
             url_name = Path(urlparse(file_url).path).name
+            # Reactor CDN attachments from different paths can share a basename.
+            if reactor_member:
+                url_name = f"{media_key}-{url_name}"
             fname = _safe_file_name(url_name, f"{post_hash or pid}.bin")
             dest = out_dir / fname
 

@@ -6,6 +6,12 @@ from webui.video_relay import RELAY
 
 BOUNDARY = "lbframe"
 KEEP_ALIVE = 5.0           # a paused video sends its last frame again this often: the stream stays open
+# (v5.44.224) The beginning of a part.  The window's browser shows a part of such an answer only when the NEXT part
+# has begun (Chromium: the picture is renewed when the next part's headers are read), so the beginning of the next
+# part goes out with every frame.  Sent before the frame, as it was, every picture was one frame behind: a paused
+# video stood on the frame before its last, and a jump made on pause showed the place left — until the frame sent
+# again ``KEEP_ALIVE`` seconds later.
+PART = f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\n\r\n".encode("ascii")
 
 
 def register(router) -> None:
@@ -22,6 +28,7 @@ def live(req: Request) -> Response:
 
     def frames():
         seq, idle = 0, 0.0
+        yield PART
         while True:
             got = RELAY.next_frame(token, seq, timeout=1.0)
             if got is None:
@@ -35,8 +42,7 @@ def live(req: Request) -> Response:
                     continue
             idle = 0.0
             seq, jpeg = got
-            yield (f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n").encode("ascii") \
-                + jpeg + b"\r\n"
+            yield jpeg + b"\r\n" + PART
 
     return Response(200, b"", f"multipart/x-mixed-replace; boundary={BOUNDARY}", stream=frames())
 

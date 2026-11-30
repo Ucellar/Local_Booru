@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import queue
+import re
 import threading
 import time
 import uuid
@@ -26,9 +27,13 @@ from core.database.storage import (
 )
 from core.grabber_md5_cache import upsert_item
 from core.network import is_permanently_disabled_url
+from core.parser.models import Match, Post
+from core.parser.sites.fapreactor import HOSTS as REACTOR_HOSTS, post_identity as reactor_post_identity
 from core.path_utils import path_key as _path_key, same_path as _same_path
 from core.site_posts import PAGE_METHODS
 from core.quiet import passed as let_pass
+
+E621_HOSTS = {"e621.net", "e926.net"}
 
 
 def _host(value: Any) -> str:
@@ -146,15 +151,30 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
     post_url = _url(item.get("post_url"))
     urls = _media_urls(item)
     site = _host(item.get("site") or post_url or (urls[0] if urls else ""))
-    groups = _groups(item)
+    page_tags = False
     try:
         trusted = int(item.get("identity_v") or 0) >= 2
     except (TypeError, ValueError):
         trusted = False
     # An older extension sent the search page as the post of a right-clicked grid card: that page
     # is never fetched as «the post» (its logo would become the original, its tag list the tags).
-    post_url, post_id = resolve_post_identity(site, post_url, item.get("post_id"), trusted=trusted,
-                                              is_post_page=bool(item.get("is_post_page")), drop_non_post_url=True)
+    if site in E621_HOSTS:
+        # Grid URLs and post IDs supplied separately are never page metadata.
+        post = re.fullmatch(r"/posts/(\d+)", urlparse(post_url).path) if _host(post_url) == site else None
+        post_id = post[1] if post else ""
+        post_url = post_url if post else ""
+        page_tags = bool(post and item.get("is_post_page") and item.get("tag_origin") == "e621_post_tags")
+        if page_tags:
+            supplied = item.get("groups")
+            item = {**item, "tags": [], "groups": {
+                key: [tag for tag in values if isinstance(tag, str) and re.fullmatch(r"[^\s*]+", tag)
+                      and not tag.startswith(("-", "+")) and not re.search(r"_[+-]", tag)]
+                for key, values in (supplied.items() if isinstance(supplied, dict) else ()) if isinstance(values, list)
+            }}
+    else:
+        post_url, post_id = resolve_post_identity(site, post_url, item.get("post_id"), trusted=trusted,
+                                                  is_post_page=bool(item.get("is_post_page")), drop_non_post_url=True)
+    groups = _groups(item) if site not in REACTOR_HOSTS and (site not in E621_HOSTS or page_tags) else {}
     post_url = _canonical_post_url(site, _url(post_url), post_id)
     md5 = _md5(item.get("md5"))
     return {
@@ -168,6 +188,8 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
         "groups": groups,
         "page_title": str(item.get("page_title") or "")[:500],
         "is_post_page": bool(item.get("is_post_page", False)),
+        "require_original": item.get("require_original") is True,
+        "tag_origin": "e621_post_tags" if page_tags else "",
         "width": max(0, int(item.get("width") or 0)),
         "height": max(0, int(item.get("height") or 0)),
         "file_size": max(0, int(item.get("file_size") or 0)),
@@ -211,6 +233,13 @@ def _existing_path(settings: dict, md5: str) -> str:
         or media_path_by_md5(settings, md5)
         or ""
     )
+
+
+def _is_nomatch(settings: dict, path: str) -> bool:
+    from core.database.connection import db
+    with db(settings, readonly=True) as con:
+        row = con.execute("SELECT bucket FROM images WHERE path=? AND deleted=0", (path,)).fetchone()
+    return bool(row and row[0] in {"no_match", "downloaded_no_match"})
 
 
 def _cleanup_staging(settings: dict, staging_path: str | Path, canonical_path: str | Path, *, operation: str) -> None:
@@ -398,6 +427,12 @@ class BrowserImportManager:
         item = normalize_item(raw_item)
         if not item.get("post_url") and not item.get("media_urls"):
             return {"ok": False, "error": "post_or_media_url_required"}
+        if item["site"] in REACTOR_HOSTS:
+            identity = reactor_post_identity(item["post_url"])
+            if not identity or identity[0] != item["site"]:
+                return {"ok": False, "error": "reactor_post_url_required"}
+            item["post_id"] = identity[1]
+            return self._enqueue("reactor", item, f"reactor:{identity[0]}:{identity[1]}")
         key = "full:" + _identity(item)
         return self._enqueue("full", item, key)
 
@@ -509,6 +544,8 @@ class BrowserImportManager:
                 with self._task_registry.bind(task_id), get_maintenance_coordinator().activity("browser_import"):
                     if kind == "metadata":
                         self._refresh_seen(task_id, item, canonical_path)
+                    elif kind == "reactor":
+                        self._queue_reactor_post(task_id, item)
                     else:
                         self._process_full(task_id, item)
             except Exception as exc:
@@ -524,6 +561,16 @@ class BrowserImportManager:
         only when the card has none from the site itself (v5.44.10: before, what the page showed replaced them — a
         grid's search word or the page's tags without categories)."""
         site = str(item.get("site") or "")
+        if _is_nomatch(self.settings, canonical_path):
+            from core.nomatch_db import entry_for_path
+            entry = entry_for_path(self.settings, canonical_path) or {}
+            if entry.get("reason") in {"no_match", "source_only", "legacy_cache"} and not (
+                entry.get("manual_url") or entry.get("visual_model") == "manual"
+            ):
+                self._process_full(task_id, item, refresh_path=canonical_path)
+            else:
+                self._set(task_id, status="done", message="сохранено решение о Браке", result_path=canonical_path)
+            return
         if _card_site_sets(self.settings, canonical_path, site) == "site":
             self._set(task_id, status="done", message="у карточки есть теги этого сайта — не тронуты", result_path=canonical_path)
             return
@@ -732,26 +779,51 @@ class BrowserImportManager:
         basis = "site_md5_alias" if canonical_alias and site_md5 else "pixiv_work_page"
         return True, image_id, basis
 
-    def _process_full(self, task_id: str, item: dict[str, Any]) -> None:
-        from core.tagger import Tagger, groups_to_tags, merge_tag_groups
-        from core.downloader_utils import download_post_file, fetch_posts_for_query, _file_url_variants, _post_id, _post_md5
+    def _queue_reactor_post(self, task_id: str, item: dict[str, Any]) -> None:
+        from core.parser.context import ParserContext
+        from core.parser.http import HttpClient
+        from core.parser.sites.fapreactor import FapreactorSite
 
-        tagger = Tagger(dict(self.settings), lambda m: self.log(f"[Browser import] {m}"))
-        post_url = str(item.get("post_url") or "")
-        site = str(item.get("site") or "")
+        http = HttpClient(self.settings, log=self.log, cancel_check=self._stop.is_set)
+        ctx = ParserContext(self.settings, http, self.log)
+        client = FapreactorSite(item["site"], {}, ctx)
+        try:
+            rows = client.fetch_link_posts(item["post_id"])
+        finally:
+            http.close_all()
+        if not rows:
+            raise RuntimeError("в открытом посте не найдены ссылки на изображения")
+        queued = []
+        for index, (post, raw) in enumerate(rows):
+            member = normalize_item({"site": post.site, "post_url": post.url, "post_id": post.post_id,
+                                     "file_url": post.file_url, "is_post_page": True, "page_index": index})
+            member.update(_resolved_post=post, _resolved_raw=raw)
+            result = self._enqueue("full", member, f"full:{post.site}:{post.post_id}:{raw['media_key']}")
+            if result.get("ok"):
+                queued.append(result["task_id"])
+        count = len(queued)
+        self._set(task_id, status="done" if count == len(rows) else "failed",
+                  message=f"Изображений в очереди: {count} из {len(rows)}", member_tasks=queued)
+
+    def _original_urls(self, item: dict[str, Any], tagger, *, site: str, post_url: str, e621: bool,
+                       resolved: bool) -> dict[str, Any]:
+        """The original's addresses first in ``item["media_urls"]`` (changed in place): from the site's post API, then
+        a direct link on the post's page — before any thumbnail; -> the site's raw post ({} when not asked/found)."""
+        from core.downloader_utils import fetch_posts_for_query, _file_url_variants, _post_id, _post_md5
 
         # Resolve the site's own post JSON first.  Context-clicks on a search
         # thumbnail often expose only a sample URL; the API post gives the true
         # original and download_post_file already orders original > sample > preview.
-        remote_post: dict[str, Any] = {}
+        remote_post: dict[str, Any] = item.get("_resolved_raw") or {}
         post_id = str(item.get("post_id") or "").strip()
-        if site and post_id:
+        if site and post_id and not resolved:
             try:
                 posts, _highest = fetch_posts_for_query(
                     site, f"id:{post_id}", self.settings, max_pages=1, run_mode="all",
                     log=lambda m: self.log(f"[Browser import metadata] {m}"),
                 )
-                remote_post = next((p for p in posts if str(_post_id(p) or "") == post_id), posts[0] if posts else {})
+                fallback = posts[0] if posts and not e621 else {}
+                remote_post = next((p for p in posts if str(_post_id(p) or "") == post_id), fallback)
                 remote_md5 = _md5(_post_md5(remote_post)) if remote_post else ""
                 if remote_md5:
                     observed_md5 = _md5(item.get("md5"))
@@ -774,7 +846,7 @@ class BrowserImportManager:
         # A concrete post page often contains a direct original link even when
         # its public JSON endpoint is blocked.  Resolve it through the same
         # timeout/session wrapper as the parser and place it ahead of thumbnails.
-        if post_url:
+        if post_url and not e621 and not resolved:
             try:
                 from core.net import http_request
                 session = tagger.session_for_host(site or _host(post_url))
@@ -801,16 +873,38 @@ class BrowserImportManager:
             except Exception as exc:
                 self.log(f"Browser import HTML original resolver warning: {type(exc).__name__}: {exc}")
 
+        return remote_post
+
+    def _site_post(self, item: dict[str, Any], tagger, *, site: str, post_url: str, post_id: str, e621: bool,
+                   remote_post: dict[str, Any]):
+        """The site's own post of the page (its tags by category, its MD5, uploader, parent); None when the site gave
+        nothing.  An e621 post's original goes first in ``item["media_urls"]``."""
         # The site's own post is the tags of that site (by category), its MD5, its uploader and parent (v5.44.10:
         # before, the page's tags went first — all of them general, a grid's card only its grid's search — and, merged
         # with the site's, a tag the site called an artist stayed «general»).  What the page shows fills in only when
         # the site gave nothing.
         site_post = None
-        if post_url:
-            try:
+        try:
+            if e621 and remote_post:
+                site_post = tagger.parse_e621_post(site, remote_post)
+            if site_post is None:
                 site_post = tagger.site_post_from_url(post_url)
-            except Exception as exc:
-                self.log(f"Browser import current-site metadata warning: {type(exc).__name__}: {exc}")
+            if e621 and site_post is not None:
+                if site_post.post_id != post_id:
+                    site_post = None
+                elif site_post.file_url:
+                    original = _url(site_post.file_url)
+                    if original:
+                        item["media_urls"] = [original] + [u for u in item["media_urls"] if u != original]
+                        item["file_url"] = original
+        except Exception as exc:
+            self.log(f"Browser import current-site metadata warning: {type(exc).__name__}: {exc}")
+        return site_post
+
+    def _site_groups(self, item: dict[str, Any], site_post, remote_post: dict[str, Any], *, site: str,
+                     post_url: str, post_id: str, e621: bool, refresh_path: str) -> tuple:
+        """The tags the card gets (the site's, else the page's), the site's MD5 and the match the parser would make
+        of it — ``item`` filled in (groups, tags, site_posts, md5); -> (site_groups, groups, site_md5, source_match)."""
         site_groups = {k: list(v) for k, v in ((site_post.groups or {}) if site_post is not None else {}).items() if v}
         if _flat(site_groups):
             groups = site_groups
@@ -823,11 +917,104 @@ class BrowserImportManager:
         item["site_posts"] = _site_post_rows(self.settings, site, site_post, remote_post)
 
         site_md5 = str(item.get("md5") or "")
-        if not site_md5 and site_post is not None and _md5(getattr(site_post, "md5", "")):
+        if (refresh_path or e621 or not site_md5) and site_post is not None and _md5(getattr(site_post, "md5", "")):
             site_md5 = _md5(site_post.md5)
         item["md5"] = site_md5
+        source_match = None
+        if site_post is not None and site_post.url and site_groups:
+            source_match = Match(site_post, method=SITE_METHOD, verified="source_post")
+        elif e621 and groups and post_url and item.get("tag_origin") == "e621_post_tags":
+            page_post = Post(site, site, post_id, post_url, md5=site_md5, groups=groups, file_url=item["file_url"])
+            source_match = Match(page_post, method="browser_manual_import", verified="source_post_tags")
 
-        # Preserve the page metadata for parser reuse before any download starts.
+        return site_groups, groups, site_md5, source_match
+
+    def _update_existing(self, task_id: str, item: dict[str, Any], tagger, canonical: str, *, site: str,
+                         post_url: str, site_md5: str, groups: dict, site_groups: dict) -> bool:
+        """The file is in LB already (and no better revision to probe): its site MD5 bound, its tags and sources
+        brought up to date — the task done.  True — done here (an alias conflict counts: said)."""
+        from core.tagger import groups_to_tags, merge_tag_groups
+        binding = self._bind_site_md5(
+            task_id,
+            canonical,
+            site_md5,
+            site=site,
+            source_url=post_url or str(item.get("file_url") or ""),
+        )
+        if not binding.get("ok") and binding.get("canonical_path") and not _same_path(
+            canonical, str(binding.get("canonical_path") or "")
+        ):
+            self._finish_alias_conflict(
+                task_id,
+                local_canonical_path=canonical,
+                alias_canonical_path=str(binding.get("canonical_path") or ""),
+            )
+            return True
+
+        self._set(task_id, message="файл уже есть; обновление источников")
+        if groups and not site_groups:
+            # Never overwrite images.hash_md5 with a remote/site hash.  The
+            # canonical row keeps the MD5 of its real local bytes.
+            _merge_metadata(self.settings, canonical, item, groups, method="browser_manual_import", md5="")
+        try:
+            tags2, srcs2, groups2 = tagger.md5_lookup_all(site_md5)
+            merged2 = merge_tag_groups(list(groups2 or []))
+            if tags2 and not groups_to_tags(merged2 or {}):
+                merged2 = {"general": list(tags2)}
+            if tags2:
+                upsert_media_metadata(
+                    self.settings, canonical, tags=tags2, groups=merged2,
+                    source_text="\n".join(str(x) for x in srcs2 or []), status="tagged",
+                    hash_md5=None, merge_existing=True, import_origin="browser_extension",
+                    source_tag_groups=list(getattr(tagger, "_last_md5_source_tag_groups", []) or []),
+                )
+        except Exception as exc:
+            self.log(f"Browser import MD5 fanout warning: {type(exc).__name__}: {exc}")
+        if site_groups:
+            _merge_metadata(self.settings, canonical, item, groups, method="browser_manual_import", md5="")
+        message = "уже был в LB; теги и источники обновлены"
+        if site_md5 and not binding.get("ok"):
+            message = "уже был в LB; теги обновлены, привязка site MD5 не подтверждена"
+        enrichment = self._persist_enrichment(canonical, item)
+        self._set(task_id, status="done", message=message, result_path=canonical, enrichment=enrichment)
+        return True
+
+    def _process_full(self, task_id: str, item: dict[str, Any], *, refresh_path: str = "") -> None:
+        from core.tagger import Tagger, groups_to_tags, merge_tag_groups
+        from core.downloader_utils import download_post_file
+
+        tagger = Tagger(dict(self.settings), lambda m: self.log(f"[Browser import] {m}"))
+        post_url = str(item.get("post_url") or "")
+        site = str(item.get("site") or "")
+        e621 = site in E621_HOSTS
+
+        resolved_post = item.get("_resolved_post")
+        remote_post = self._original_urls(item, tagger, site=site, post_url=post_url, e621=e621,
+                                          resolved=resolved_post is not None)
+        post_id = str(item.get("post_id") or "").strip()
+        site_post = resolved_post if resolved_post is not None or not post_url else \
+            self._site_post(item, tagger, site=site, post_url=post_url, post_id=post_id, e621=e621,
+                            remote_post=remote_post)
+        site_groups, groups, site_md5, source_match = self._site_groups(
+            item, site_post, remote_post, site=site, post_url=post_url, post_id=post_id, e621=e621,
+            refresh_path=refresh_path)
+
+        if refresh_path:
+            if site not in E621_HOSTS and not (
+                site_post and post_id and str(site_post.post_id) == post_id and _host(site_post.url) == site
+                and _md5(site_post.md5)
+            ):
+                self._set(task_id, status="done", message="сайт не подтвердил пост и MD5", result_path=refresh_path)
+                return
+            matched = _existing_path(self.settings, site_md5) if site_md5 else ""
+            alias = media_path_by_site_md5(self.settings, site_md5) if site_md5 else ""
+            if not source_match or not (matched or alias) or any(
+                not _same_path(candidate, refresh_path) for candidate in (matched, alias) if candidate
+            ) or not _is_nomatch(self.settings, refresh_path):
+                self._set(task_id, status="done", message="нет подтверждённого совпадения", result_path=refresh_path)
+                return
+
+        # Preserve the post metadata for Grabber reuse before any download starts.
         cache_item = {
             "md5": site_md5,
             "post_urls": [post_url] if post_url else [],
@@ -835,7 +1022,7 @@ class BrowserImportManager:
             "download_url": item.get("file_url") or "",
             "groups": groups,
             "tags": _flat(groups),
-            "source_tag_groups": _source_bundle(item, groups, "browser_manual_import"),
+            "source_tag_groups": _source_bundle(item, groups, SITE_METHOD if site_post and site_groups else "browser_manual_import"),
             "sites": [site] if site else [],
             "post": {"id": item.get("post_id") or ""},
         }
@@ -855,61 +1042,22 @@ class BrowserImportManager:
             )
             return
         canonical = canonical_direct or canonical_alias
+        reusable_nomatch = canonical if canonical and source_match and _is_nomatch(self.settings, canonical) else ""
         upgrade_target = ""
         upgrade_image_id = 0
         upgrade_identity_basis = ""
-        if canonical:
+        if canonical and not reusable_nomatch:
             probe, upgrade_image_id, upgrade_identity_basis = self._should_probe_upgrade(
                 canonical, canonical_alias=canonical_alias, site_md5=site_md5, item=item
             )
             if probe:
                 upgrade_target = canonical
                 self._set(task_id, message="найдена возможная более качественная ревизия; проверка оригинала")
-            else:
-                binding = self._bind_site_md5(
-                    task_id,
-                    canonical,
-                    site_md5,
-                    site=site,
-                    source_url=post_url or str(item.get("file_url") or ""),
-                )
-                if not binding.get("ok") and binding.get("canonical_path") and not _same_path(
-                    canonical, str(binding.get("canonical_path") or "")
-                ):
-                    self._finish_alias_conflict(
-                        task_id,
-                        local_canonical_path=canonical,
-                        alias_canonical_path=str(binding.get("canonical_path") or ""),
-                    )
-                    return
-
-                self._set(task_id, message="файл уже есть; обновление источников")
-                if groups:
-                    # Never overwrite images.hash_md5 with a remote/site hash.  The
-                    # canonical row keeps the MD5 of its real local bytes.
-                    _merge_metadata(self.settings, canonical, item, groups, method="browser_manual_import", md5="")
-                try:
-                    tags2, srcs2, groups2 = tagger.md5_lookup_all(site_md5)
-                    merged2 = merge_tag_groups(list(groups2 or []))
-                    if tags2 and not groups_to_tags(merged2 or {}):
-                        merged2 = {"general": list(tags2)}
-                    if tags2:
-                        upsert_media_metadata(
-                            self.settings, canonical, tags=tags2, groups=merged2,
-                            source_text="\n".join(str(x) for x in srcs2 or []), status="tagged",
-                            hash_md5=None, merge_existing=True, import_origin="browser_extension",
-                            source_tag_groups=list(getattr(tagger, "_last_md5_source_tag_groups", []) or []),
-                        )
-                except Exception as exc:
-                    self.log(f"Browser import MD5 fanout warning: {type(exc).__name__}: {exc}")
-                message = "уже был в LB; теги и источники обновлены"
-                if site_md5 and not binding.get("ok"):
-                    message = "уже был в LB; теги обновлены, привязка site MD5 не подтверждена"
-                enrichment = self._persist_enrichment(canonical, item)
-                self._set(task_id, status="done", message=message, result_path=canonical, enrichment=enrichment)
+            elif self._update_existing(task_id, item, tagger, canonical, site=site, post_url=post_url,
+                                       site_md5=site_md5, groups=groups, site_groups=site_groups):
                 return
         urls = list(item.get("media_urls") or [])
-        if not urls:
+        if not urls and not reusable_nomatch:
             raise RuntimeError("не найден URL оригинала")
         self._set(task_id, message="скачивание оригинала")
         post = dict(remote_post or {})
@@ -921,7 +1069,9 @@ class BrowserImportManager:
         # official nested original such as e621 file.url.
         post["browser_media_urls"] = list(urls)
         try:
-            if isinstance(item.get("ugoira"), dict) and item.get("ugoira", {}).get("zip_url"):
+            if reusable_nomatch:
+                downloaded = reusable_nomatch
+            elif isinstance(item.get("ugoira"), dict) and item.get("ugoira", {}).get("zip_url"):
                 from core.pixiv_ugoira import process_ugoira
                 self._set(task_id, message="скачивание и сборка Pixiv ugoira")
                 asset = process_ugoira(
@@ -933,7 +1083,7 @@ class BrowserImportManager:
                 ok, downloaded = download_post_file(
                     site, post, self.settings, query="browser_extension",
                     operation="browser_import", log=lambda m: self.log(f"[Browser import] {m}"),
-                    allow_reduced=True,
+                    allow_reduced=not item.get("require_original"),
                 )
         except Exception as exc:
             from core.download_policy import DownloadBlockedByPolicy
@@ -1057,7 +1207,7 @@ class BrowserImportManager:
             return
 
         canonical_pre = canonical_actual or canonical_site
-        if canonical_pre:
+        if canonical_pre and not (source_match and _is_nomatch(self.settings, canonical_pre)):
             binding = self._bind_site_md5(
                 task_id,
                 canonical_pre,
@@ -1077,7 +1227,7 @@ class BrowserImportManager:
                 return
 
             self._set(task_id, message="дубль найден до парсера; обновление источников")
-            if groups:
+            if groups and not site_groups:
                 _merge_metadata(self.settings, canonical_pre, item, groups, method="browser_manual_import", md5="")
             if site_md5:
                 try:
@@ -1094,6 +1244,8 @@ class BrowserImportManager:
                         )
                 except Exception as exc:
                     self.log(f"Browser import site-MD5 fanout warning: {type(exc).__name__}: {exc}")
+            if site_groups:
+                _merge_metadata(self.settings, canonical_pre, item, groups, method="browser_manual_import", md5="")
             _cleanup_staging(
                 self.settings,
                 downloaded_path,
@@ -1127,7 +1279,9 @@ class BrowserImportManager:
             # External exact searches must use the authoritative post MD5.  The
             # parser still computes and persists actual_md5 for local dedupe.
             run_settings["_authoritative_site_md5s"] = [site_md5]
-        result = Tagger(run_settings, lambda m: self.log(f"[Browser parser] {m}")).process_image(downloaded_path)
+        result = Tagger(run_settings, lambda m: self.log(f"[Browser parser] {m}")).process_image(
+            downloaded_path, source_match=source_match,
+        )
         canonical = _existing_path(self.settings, actual_md5)
         binding: dict[str, Any] = {"ok": True, "reason": "not_required", "canonical_path": canonical}
         if canonical and site_md5:

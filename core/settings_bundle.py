@@ -43,6 +43,10 @@ def exported_settings(settings: dict, *, include_secrets: bool = False) -> dict:
     # «_…» keys are the running program's state (``_parser_running``…), not settings: never in a profile
     data = json.loads(json.dumps({k: v for k, v in dict(settings or {}).items() if not str(k).startswith("_")},
                                  ensure_ascii=False))
+    # VLESS profiles are encrypted to the local Windows user and cannot be restored elsewhere.
+    for key in ("booru_vless_profile", "booru_vless_profile_2", "booru_vless_profile_3", "vless_subscription",
+                "mcp_token"):                    # (v5.44.221) the key of this computer's MCP server: never in a profile
+        data.pop(key, None)
     return data if include_secrets else _redact(data)
 
 
@@ -183,6 +187,8 @@ def merge_profile(current: dict, imported: dict) -> dict:
 # Places and state of this computer: a profile made on another one (or before the archive moved) must not
 # point the program at its folders, its database or its state — they keep their current values.
 LOCAL_KEYS = frozenset({
+    "booru_route_first", "booru_route_mode", "booru_proxy_port", "booru_vless_profile", "booru_vless_profile_2", "booru_vless_profile_3",
+    "vless_subscription", "mcp_token", "mcp_port",
     "root", "output_dir", "manga_root", "settings_storage_dir", "separate_settings_storage", "light_backup_dir",
     "visual_nomatch_clip_model_dir", "nomatch_compact_classifier_onnx", "nomatch_text_detector_onnx",
     "external_browser_executable", "logo_path", "light_backup_last_at",

@@ -13,6 +13,7 @@ from pathlib import Path
 from core import trash_tools
 from core.database.connection import db
 from core.tag_utils import normalize_tag, should_hide_tag
+from core.video_probe import VIDEO_EXTS
 
 _LOG = logging.getLogger("local_booru.webui")
 
@@ -20,16 +21,14 @@ ORDERS = {"newest": "Сначала новые", "oldest": "Сначала ст�
           "filename": "По имени файла"}
 
 
-LONG_VIDEO = "COALESCE(i.duration,0) > ?"           # a video card longer than the tab «Видео» takes (data.video_limit)
-NOT_LONG_VIDEO = "COALESCE(i.duration,0) <= ?"
+DOWNLOADED_VIDEO = "i.id IN (SELECT image_id FROM video_download_cards)"
 VIDEO_SECTION = "videos"                             # the tab «Видео»: the long videos of the library
 # Sections that show every card whatever its length: what is in the trash or in Брак is looked at to be dealt with.
 ALL_LENGTHS = {"trash", "no_match"}
 
 
 def video_limit(settings: dict | None) -> int:
-    """Seconds: a video card longer than this is on the tab «Видео», not in the gallery (0 — every video is in the
-    gallery).  «Настройки → Видео»."""
+    """Seconds above which a library card automatically moves to «Видео» (0 disables automatic selection)."""
     try:
         return max(0, int((settings or {}).get("video_tab_seconds", 60)))
     except (TypeError, ValueError):
@@ -37,8 +36,9 @@ def video_limit(settings: dict | None) -> int:
 
 
 def is_long_video(settings: dict | None, item: dict | None) -> bool:
-    """(v5.44.121) A card of a long video (the tab «Видео»: longer than :func:`video_limit`) — played once, its place
-    kept; a short one goes round as a gif does."""
+    """A card on the video shelf plays once and remembers its place."""
+    if (item or {}).get("video_download_title") is not None:
+        return True
     limit = video_limit(settings)
     try:
         return limit > 0 and float((item or {}).get("duration") or 0) > limit
@@ -47,14 +47,14 @@ def is_long_video(settings: dict | None, item: dict | None) -> bool:
 
 
 def section_filter(section: str, settings: dict | None = None) -> tuple[str, list[str], list]:
-    """(bucket for repository search, extra WHERE, its params) for a gallery section.  The gallery leaves out the
-    videos longer than ``video_limit`` (they are on the tab «Видео»: section ``videos``), except in the trash and in
-    Брак."""
+    """Bucket, SQL conditions and parameters for a shelf. Trash and Брак include cards of every length."""
     section = str(section or "all")
     limit = video_limit(settings)
+    video = f"({DOWNLOADED_VIDEO} OR COALESCE(i.duration,0) > ?)" if limit else DOWNLOADED_VIDEO
+    params = [limit] if limit else []
     if section == VIDEO_SECTION:
-        return "all", [LONG_VIDEO], [limit if limit > 0 else 10 ** 9]
-    length = ([NOT_LONG_VIDEO], [limit]) if limit > 0 and section not in ALL_LENGTHS else ([], [])
+        return "all", [video], params
+    length = ([f"NOT ({video})"], params) if section not in ALL_LENGTHS else ([], [])
     if section == "favorites":
         return "all", ["i.favorite=1", *length[0]], length[1]
     if section in {"inbox", "found", "downloaded", "no_match", "trash", "archive"}:
@@ -62,7 +62,7 @@ def section_filter(section: str, settings: dict | None = None) -> tuple[str, lis
     return "all", length[0], length[1]
 
 
-_VIDEO_EXTS = (".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v")
+_VIDEO_EXTS = tuple(sorted(VIDEO_EXTS))
 
 # The words of the section «Брак» (links above its pictures, webui/pages/nomatch.py): word -> (the Брак entries
 # that are meant, whether the card is one of them or not, the label).  A card is matched by its file (the Брак
@@ -150,8 +150,8 @@ def _filters(settings: dict, query: str, section: str) -> tuple[str, str, list[s
 
 
 def long_videos_found(settings: dict, query: str, *, source: str = "all") -> int:
-    """How many videos of a gallery search are on the tab «Видео» instead (0 when the tab takes none)."""
-    if video_limit(settings) <= 0 or not str(query or "").strip():
+    """How many videos matching the gallery search belong on the video shelf."""
+    if not str(query or "").strip():
         return 0
     tags, bucket, extra, params = _filters(settings, query, VIDEO_SECTION)
     return _counted(settings, tags, source, bucket, extra, params, False)
@@ -179,7 +179,9 @@ def mark_tiles(settings: dict, items: list) -> list:
 
 
 def search_page(settings: dict, query: str, *, section: str = "all", source: str = "all", order: str = "newest",
-                page: int = 1, per_page: int = 42) -> tuple[list, int]:
+                page: int = 1, per_page: int = 42, bare: bool = False) -> tuple[list, int]:
+    """A page of the gallery: (its cards, how many tiles the search has, how many files).  ``bare`` — (v5.44.227)
+    the cards without their tags and sources (:func:`page_mark` of a page asked «is it still the same?»)."""
     from core.database.repository import enrich_items, search_items
     tags, bucket, extra, params = _filters(settings, query, section)
     collapse = collapses(settings, section)
@@ -191,10 +193,31 @@ def search_page(settings: dict, query: str, *, section: str = "all", source: str
     items = search_items(settings, tags, source, bucket, limit=per_page, offset=offset,
                          order=order if order in ORDERS else "newest", extra_where=extra, extra_params=params,
                          collapse_sets=collapse)
-    enrich_items(settings, items, tag_source=source or "all")
+    if not bare:
+        enrich_items(settings, items, tag_source=source or "all")
     if collapse:
         mark_tiles(settings, items)
     return items, total, files_total
+
+
+def base_token(settings: dict) -> str:
+    """(v5.44.227) :func:`base_mark` as a short word a page carries: the same word — nothing was written to the base
+    since (the gallery asks «anything new?» every few seconds: two looks at the disk, no question to the base)."""
+    import hashlib
+    return hashlib.sha1(repr(base_mark(settings)).encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def page_mark(items: list, total: int, files_total: int) -> str:
+    """(v5.44.227) What a page of the gallery shows, as a short word: its tiles in their order (a сборка with its
+    size, a card with its «в избранном» and its mark), and how many tiles and files the search has.  Another word —
+    the page is asked anew (booru.js ``liveGallery``): what the parser found and what was downloaded appears by
+    itself (the owner, 29.11.2026: «обновление не в реальном времени»)."""
+    import hashlib
+    parts = [str(int(total)), str(int(files_total))]
+    for item in items:
+        parts.append(f"{int(item['id'])}:{int(item.get('set_count') or 0)}:{1 if item.get('favorite') else 0}"
+                     f":{int(item.get('rating') or 0)}")
+    return hashlib.sha1("|".join(parts).encode("ascii")).hexdigest()[:16]
 
 
 def count_tiles(settings: dict, query: str, *, section: str = "all", source: str = "all") -> int:
@@ -205,8 +228,13 @@ def count_tiles(settings: dict, query: str, *, section: str = "all", source: str
 
 def base_mark(settings: dict) -> tuple:
     """What changes whenever anything is written to the base: the size and the time of its file and of its journal
-    (every commit goes into the journal; a journal put back into the file changes the file).  Two looks at the disk,
-    nothing read."""
+    (every commit goes into the journal; a journal put back into the file changes the file), and on Windows the
+    counter of commits SQLite keeps in the journal's index.  Two looks at the disk and 48 bytes read.
+
+    (v5.44.206) The size and the time alone missed a write on Windows: a journal that starts over keeps its size, and
+    two commits within one tick of the system clock (~15 ms) have the same time — the gallery showed the count from
+    before a write for up to two minutes (GS4: the journal 4 416 672 bytes and the same time before and after a
+    commit, its index counter 504 → 505)."""
     from core.database.connection import db_path
     path = db_path(settings)
     out = [str(path)]
@@ -216,7 +244,28 @@ def base_mark(settings: dict) -> tuple:
             out.append((st.st_size, st.st_mtime_ns))
         except OSError:
             out.append(None)
+    out.append(_journal_index(str(path)))
     return tuple(out)
+
+
+INDEX_READABLE = os.name == "nt"
+
+
+def _journal_index(path: str) -> bytes | None:
+    """The header of the journal's index (``<base>-shm``: the commit counter, the last frame, the journal's salts) —
+    changes with every commit, whatever the size and the time of the files say.
+
+    Windows only: there a lock belongs to the handle that took it, and the 48 bytes lie before the bytes SQLite locks
+    (from 120); read unbuffered — a buffered read takes 8 KB and meets a lock held there (PermissionError).  On Linux
+    and macOS the file is not opened: closing any handle of a file drops every lock the process holds on it, SQLite's
+    too (POSIX locks) — a read here could let two writers into the base."""
+    if not INDEX_READABLE:
+        return None
+    try:
+        with open(path + "-shm", "rb", buffering=0) as index:
+            return index.read(48)
+    except OSError:
+        return None
 
 
 class PageCounts:
@@ -547,7 +596,9 @@ def tag_categories(settings: dict) -> dict:
 def post_detail(settings: dict, image_id: int) -> dict | None:
     from core.database.repository import enrich_items
     with db(settings, readonly=True) as con:
-        row = con.execute("SELECT * FROM images WHERE id=?", (int(image_id),)).fetchone()
+        row = con.execute("SELECT i.*, v.title AS video_download_title, v.poster_key AS video_download_poster "
+                          "FROM images i LEFT JOIN video_download_cards v ON v.image_id=i.id WHERE i.id=?",
+                          (int(image_id),)).fetchone()
         if row is None:
             return None
         item = dict(row)
@@ -597,17 +648,27 @@ def file_path_of(settings: dict, image_id: int) -> Path | None:
     return path if path.is_file() else None
 
 
-def file_and_version_of(settings: dict, image_id: int) -> tuple[Path | None, str]:
-    """The card's file (None when it is not on disk) and the version of its picture addresses
-    (``media_version``): the pages put it into ``/media/<id>?v=…``, and only an address with the current
-    version may be kept by the browser."""
+def file_and_version_of(settings: dict, image_id: int, *,
+                        picture: bool = False) -> tuple[Path | tuple[bytes, str] | None, str]:
+    """The card's file and URL version. A requested picture can also be a saved (poster bytes, MIME type)."""
+    columns = "i.path, i.hash_md5, i.size_bytes, i.mtime_ns"
+    join = ""
+    if picture:
+        columns += ", v.poster_key, v.poster, v.poster_type"
+        join = "LEFT JOIN video_download_cards v ON v.image_id=i.id"
     with db(settings, readonly=True) as con:
-        row = con.execute("SELECT path, hash_md5, size_bytes, mtime_ns FROM images WHERE id=?",
-                          (int(image_id),)).fetchone()
+        row = con.execute(f"SELECT {columns} FROM images i {join} WHERE i.id=?", (int(image_id),)).fetchone()
     if row is None:
         return None, ""
     path = Path(str(row["path"] or ""))
-    return (path if path.is_file() else None), media_version(dict(row))
+    version = media_version(dict(row))
+    if not path.is_file():
+        return None, version
+    if picture:
+        if row["poster_key"] and row["poster"]:
+            return (row["poster"], row["poster_type"]), picture_version(version, path, row["poster_key"])
+        version = picture_version(version, path)
+    return path, version
 
 
 def media_version(item: dict) -> str:
@@ -630,10 +691,11 @@ def media_version(item: dict) -> str:
 VIDEO_PICTURE_MARK = ".a300"
 
 
-def picture_version(version: str, path) -> str:
-    """The version in ``/thumb/<id>`` and ``/poster/<id>`` of a card whose file is ``path``: a video's carries
-    :data:`VIDEO_PICTURE_MARK`."""
+def picture_version(version: str, path, poster_key: str = "") -> str:
+    """Version a saved poster by its contents and a generated video frame by :data:`VIDEO_PICTURE_MARK`."""
     from core.image_safe import VIDEO_SUFFIXES
+    if poster_key:
+        return f"{version}.{poster_key}"
     return version + VIDEO_PICTURE_MARK if Path(str(path or "")).suffix.lower() in VIDEO_SUFFIXES else version
 
 
@@ -642,7 +704,7 @@ def media_url(kind: str, item: dict) -> str:
     mtime_ns (and path: a video's preview and poster have their own version — :func:`picture_version`)."""
     version = media_version(item)
     if kind in ("thumb", "poster"):
-        version = picture_version(version, item.get("path"))
+        version = picture_version(version, item.get("path"), item.get("video_download_poster") or "")
     return f"/{kind}/{int(item['id'])}?v={version}"
 
 

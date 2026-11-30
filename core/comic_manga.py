@@ -693,15 +693,39 @@ def _round(settings: dict, *, stop_check=None, parser: bool = False, say=None) -
     stop_check = stop_check or (lambda: False)
     from core import manga_library as M
     out = {"moved": [], "copied": [], "more": False, "no_room": "", "wait": 0.0}
-    if not enabled(settings) or not M.manga_root(settings):
+    if not M.manga_root(settings):
+        return out
+    from core import parser_manga
+    if enabled(settings) or parser_manga.enabled(settings):
+        _look_if_due(settings)
+    deadline = time.monotonic() + ROUND_SECONDS
+    if not stop_check():
+        got = parser_manga.background_round(settings, stop_check=stop_check,
+                                            seconds=ROUND_SECONDS / 2, say=say)
+        out["copied"] += list(got.get("copied") or [])
+        out["more"] = bool(got.get("more"))
+        out["wait"] = float(got.get("wait") or 0)
+        out["no_room"] = str(got.get("no_room") or "")
+    if out["no_room"]:
+        return out
+    from core import parser_loose                       # (v5.44.164) the pages of manga among the loose pictures:
+    left = deadline - time.monotonic()                  # a short part of the round (it works only when it has what)
+    if left > 1 and not stop_check():
+        try:
+            got = parser_loose.background_round(settings, stop_check=stop_check, say=say,
+                                                seconds=min(float(parser_loose.ROUND_SECONDS), left))
+        except Exception as exc:  # noqa: BLE001 - its trouble does not stop the folders' round
+            _LOG.warning("the loose pictures' round failed: %s: %s", type(exc).__name__, exc, exc_info=True)
+            got = {}
+        out["more"] = out["more"] or bool(got.get("more"))
+        out["wait"] = max(out["wait"], float(got.get("wait") or 0))
+    if not enabled(settings):
         return out
     finished = _finish_cut_short(Path(M.manga_root(settings)))     # (v5.44.116) a rename cut short — finished first
     if finished:
         M.LIBRARY.invalidate()
         out["copied"] += [name for key, name in finished if key.startswith("root:")]   # a comic's — with its cards
     forget_old_gone()                                   # (v5.44.127) the old copies the owner took out: as new
-    _look_if_due(settings)                              # the parser's folder kept known (the parser skips its manga)
-    deadline = time.monotonic() + ROUND_SECONDS
     for comic in candidates(settings):
         if stop_check() or time.monotonic() > deadline:
             out["more"] = True
@@ -724,28 +748,6 @@ def _round(settings: dict, *, stop_check=None, parser: bool = False, say=None) -
                 parser_manga.link_folder(settings, f"comic:{comic.key}", comic.title, Path(got["folder"]),
                                          said["url"], how=str(said.get("how") or ""), by=str(said.get("by") or ""),
                                          stop_check=stop_check)
-    from core import parser_loose                       # (v5.44.164) the pages of manga among the loose pictures:
-    left = deadline - time.monotonic()                  # a short part of the round (it works only when it has what)
-    if left > 1 and not stop_check():
-        try:
-            got = parser_loose.background_round(settings, stop_check=stop_check, say=say,
-                                                seconds=min(float(parser_loose.ROUND_SECONDS), left))
-        except Exception as exc:  # noqa: BLE001 - its trouble does not stop the folders' round
-            _LOG.warning("the loose pictures' round failed: %s: %s", type(exc).__name__, exc, exc_info=True)
-            got = {}
-        out["more"] = out["more"] or bool(got.get("more"))
-        out["wait"] = float(got.get("wait") or 0)
-    if _LOOKING.locked():
-        return out                                      # (the parser's folder is being looked at: next time)
-    from core import parser_manga                       # (v5.44.125) only what is confirmed a manga is copied
-    left = deadline - time.monotonic()
-    if left > 1 and not stop_check():
-        got = parser_manga.background_round(settings, stop_check=stop_check, seconds=left, say=say)
-        out["copied"] += list(got.get("copied") or [])
-        out["more"] = out["more"] or bool(got.get("more"))
-        out["wait"] = max(out["wait"], float(got.get("wait") or 0))
-        if got.get("no_room"):
-            out["no_room"] = str(got["no_room"])
     return out
 
 

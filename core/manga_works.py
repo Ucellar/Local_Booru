@@ -27,6 +27,7 @@ import threading
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
+from core.file_safety import replace_retrying
 
 _LOG = logging.getLogger("local_booru.manga")
 
@@ -311,6 +312,8 @@ def _natural(text) -> list:
 
 # ── what was done by hand ────────────────────────────────────────────────────────────
 _MANUAL_LOCK = threading.Lock()
+SAVED = [0]     # (v5.44.220) how many times the program wrote it: two writes in one tick of the file's time on Windows
+                # (the virtual machine: «Убрать из сборки», then «Как решит программа») left a page's сборки as before
 
 
 def _manual_file() -> Path:
@@ -338,7 +341,8 @@ def _save(data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     temp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(temp, path)
+    replace_retrying(temp, path)
+    SAVED[0] += 1
 
 
 def take_apart(manga_id: str) -> dict:

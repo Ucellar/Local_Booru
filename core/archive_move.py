@@ -257,14 +257,17 @@ def _loose(rel: Path, part: Path) -> bool:
 
 def _files(root: Path, part: Path, *, bases: bool = False) -> dict:
     """{relative path: (size, mtime_ns)} of the regular files under ``root`` — the bases only (``bases``) or all but
-    them; the orders of the archive, the copy's mark and half-copied files left out; links to folders not followed."""
+    them; the orders of the archive, the copy's mark and half-copied files left out; links to folders not followed.
+    For reconciliation, an unreadable path must never be mistaken for a deleted file."""
     out: dict = {}
     stack = [Path()]
     while stack:
         rel_dir = stack.pop()
         try:
             entries = list(os.scandir(_long(root / rel_dir)))
-        except FileNotFoundError:
+        except OSError as exc:
+            if not _loose(rel_dir, part):
+                raise MoveError(f"Папка {root / rel_dir} не читается: {exc}") from exc
             continue
         for entry in entries:
             rel = rel_dir / entry.name
@@ -279,7 +282,9 @@ def _files(root: Path, part: Path, *, bases: bool = False) -> dict:
                 if _is_base(rel, part) != bases:
                     continue
                 st = entry.stat()
-            except OSError:
+            except OSError as exc:
+                if not _loose(rel, part):
+                    raise MoveError(f"Файл {root / rel} не читается: {exc}") from exc
                 continue
             out[rel] = (int(st.st_size), int(st.st_mtime_ns))
     return out
@@ -363,11 +368,17 @@ def copy_job(progress: Callable, stop_check: Callable) -> dict:
         return {"failed": f"В {target} нет отметки копии этого архива — перенос надо заказать заново"}
     progress(f"Переношу архив: {root} → {target}")
     progress("Считаю файлы архива…")
-    files = _files(root, part)
+    try:
+        files = _files(root, part)
+        # The bases are copied during finish, but their space is needed too.
+        later = sum(size for size, _t in _files(root, part, bases=True).values())
+    except MoveError as exc:
+        order["error"] = str(exc)
+        _save(order)
+        return {"failed": str(exc)}
     total = sum(size for size, _t in files.values())
     todo = [(rel, size, mtime) for rel, (size, mtime) in sorted(files.items()) if not _same(target / rel, size, mtime)]
     need = sum(size for _r, size, _t in todo)
-    later = sum(size for size, _t in _files(root, part, bases=True).values())    # the bases: at the start
     order.update(total_files=len(files), total_bytes=total, error="")
     progress(f"В архиве {len(files)} файлов, {human(total)}; копировать {len(todo)}, {human(need)}; база — "
              f"{human(later)}, она копируется при перезапуске")
@@ -471,10 +482,18 @@ def _with_old(column: str, paths: Paths) -> tuple:
     return f"typeof({_q(column)})='text' AND ({found})", paths.needles
 
 
+def _any_old(columns: list, paths: Paths) -> tuple:
+    """(SQL condition, its arguments): any of the columns' texts may have the old folder in it."""
+    parts = [_with_old(column, paths) for column in columns]
+    return " OR ".join(f"({cond})" for cond, _a in parts), tuple(a for _c, args in parts for a in args)
+
+
 def rewrite_base(path: Path, paths: Paths) -> dict:
     """Every text of every table of the base at ``path`` with the old archive's folder in it → the new one; the base
-    checked (``quick_check``).  {"changed": rows, "left": texts still with the old folder, "ok": the check's word}.
-    SQLite picks the texts that may have it (``_with_old``), Python looks closer: a whole base is not read."""
+    checked (``quick_check``).  {"changed": texts, "left": texts still with the old folder, "ok": the check's word}.
+    SQLite picks the rows that may have it (``_with_old``), Python looks closer: a whole base is not read.
+    (v5.44.212) A table is read once for all its text columns (and once more to count what is left): read once for
+    each column, the owner's base of 1.25 GB took more than a quarter of an hour (the work itself — under a minute)."""
     con = sqlite3.connect(str(path), timeout=30)
     try:
         con.create_function("lb_old_path", 1, lambda value: 1 if isinstance(value, str) and paths.has(value) else 0,
@@ -484,6 +503,9 @@ def rewrite_base(path: Path, paths: Paths) -> dict:
         virtual = {name for name, sql in tables if str(sql or "").lstrip().upper().startswith("CREATE VIRTUAL")}
         plain = [(name, sql) for name, sql in tables
                  if not (name.startswith("sqlite_") or name in virtual or any(name.startswith(v + "_") for v in virtual))]
+
+        def texts_of(name: str) -> list:
+            return [c[1] for c in con.execute(f"PRAGMA table_info({_q(name)})").fetchall() if _texty(c[2])]
         changed = 0
         for name, sql in plain:
             columns = con.execute(f"PRAGMA table_info({_q(name)})").fetchall()
@@ -498,26 +520,31 @@ def rewrite_base(path: Path, paths: Paths) -> dict:
                 continue
             key_sql = ", ".join(_q(k) if k != "rowid" else "rowid" for k in keys)
             where = " AND ".join(f"{_q(k) if k != 'rowid' else 'rowid'}=?" for k in keys)
-            for column in texts:
-                cond, args = _with_old(column, paths)
-                updates = []
-                for row in con.execute(f"SELECT {key_sql}, {_q(column)} FROM {_q(name)} WHERE {cond}", args).fetchall():
-                    value = row[-1]
-                    if value and paths.has(value):
+            cond, args = _any_old(texts, paths)
+            text_sql = ", ".join(_q(c) for c in texts)
+            # a row's texts in one UPDATE: a key of a table WITHOUT ROWID may have the old folder in it too
+            for row in con.execute(f"SELECT {key_sql}, {text_sql} FROM {_q(name)} WHERE {cond}", args).fetchall():
+                key = row[:len(keys)]
+                news = []
+                for column, value in zip(texts, row[len(keys):]):
+                    if isinstance(value, str) and value and paths.has(value):
                         new = paths.text(value)
                         if new != value:
-                            updates.append((new, *row[:-1]))
-                for update in updates:
-                    con.execute(f"UPDATE {_q(name)} SET {_q(column)}=? WHERE {where}", update)
-                changed += len(updates)
+                            news.append((column, new))
+                if news:
+                    sets = ", ".join(f"{_q(column)}=?" for column, _n in news)
+                    con.execute(f"UPDATE {_q(name)} SET {sets} WHERE {where}", (*[n for _c, n in news], *key))
+                    changed += len(news)
         con.commit()
         left = 0
         for name, _sql in plain:
-            for column in [c[1] for c in con.execute(f"PRAGMA table_info({_q(name)})").fetchall() if _texty(c[2])]:
-                cond, args = _with_old(column, paths)
-                for (value,) in con.execute(f"SELECT {_q(column)} FROM {_q(name)} WHERE {cond}", args):
-                    if value and paths.has(value):
-                        left += 1
+            texts = texts_of(name)
+            if not texts:
+                continue
+            cond, args = _any_old(texts, paths)
+            text_sql = ", ".join(_q(c) for c in texts)
+            for row in con.execute(f"SELECT {text_sql} FROM {_q(name)} WHERE {cond}", args):
+                left += sum(1 for value in row if isinstance(value, str) and value and paths.has(value))
         try:
             con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except sqlite3.DatabaseError:
@@ -642,6 +669,11 @@ def _finish(order: dict, say: Callable, note: Callable) -> dict:
     say("Сверяю файлы архива и копии…", 0, 0)
     files = _files(root, part)
     have = _files(target, part)
+    bases = _files(root, part, bases=True)
+    have_bases = _files(target, part, bases=True)
+    main_rel = part / "db" / MAIN_BASE
+    if main_rel not in bases:
+        raise MoveError(f"В исходном архиве нет базы {root / main_rel}")
     todo = [(rel, size, mtime) for rel, (size, mtime) in sorted(files.items()) if not _same(target / rel, size, mtime)]
     need = sum(size for _r, size, _t in todo)
     gone = [rel for rel in have if rel not in files]
@@ -664,8 +696,7 @@ def _finish(order: dict, say: Callable, note: Callable) -> dict:
         except FileNotFoundError:
             pass
     # the bases, as they are now (the program is not running)
-    bases = _files(root, part, bases=True)
-    for rel in _files(target, part, bases=True):
+    for rel in have_bases:
         if rel not in bases:
             os.unlink(_long(target / rel))
     total = sum(size for size, _t in bases.values())
@@ -678,7 +709,7 @@ def _finish(order: dict, say: Callable, note: Callable) -> dict:
         _copy(root / rel, target / rel, lambda: False, counted_base)
     # the paths
     paths = Paths(root, target)
-    main = target / part / "db" / MAIN_BASE
+    main = target / main_rel
     for rel in sorted(bases):
         name = rel.name.lower()
         if not name.endswith(BASE_EXTS):
@@ -695,21 +726,22 @@ def _finish(order: dict, say: Callable, note: Callable) -> dict:
             raise MoveError(f"Проверка базы {rel.name} после переноса: {result['ok']}, старых путей осталось "
                             f"{result['left']}")
         note(f"перенос архива: {rel} — путей изменено {result['changed']}")
-    changed_json = 0
+    rewritten_sizes = {}
     for rel in sorted(_files(target, part)):
         if rel.suffix.lower() == ".json" and (part in rel.parents):
             if rewrite_json(target / rel, paths):
-                changed_json += 1
-    note(f"перенос архива: файлов настроек с новыми путями — {changed_json}")
+                rewritten_sizes[rel] = os.stat(_long(target / rel)).st_size
+    note(f"перенос архива: файлов настроек с новыми путями — {len(rewritten_sizes)}")
     # the check: every file there and whole (a settings file has new paths; the journals change while it goes)
     say("Проверяю копию…", 0, 0)
     copied = _files(target, part)
     for rel, (size, _mtime) in files.items():
-        if _loose(rel, part) or (rel.suffix.lower() == ".json" and part in rel.parents):
+        if _loose(rel, part):
             continue
         got = copied.get(rel)
         if got is None:
             raise MoveError(f"В копии нет файла {rel}")
+        size = rewritten_sizes.get(rel, size)
         if got[0] != size:
             raise MoveError(f"Файл {rel} скопирован не целиком ({got[0]} из {size} байт)")
     if not main.exists():

@@ -48,6 +48,17 @@ NO_PICTURE = ("Собственный проигрыватель програм�
 QUALITY = 84
 START_TRIES = 4             # the jump to where an episode stopped last time: asked again if it did not take …
 START_WAIT = 6.0            # … for this many seconds in all
+# (v5.44.224) a jump the page asked for: the page is told the place asked for at once, not the place the player still
+# says (the jump is made a moment later, from the window's event loop — the page counted its next jump from the old
+# place: two quick presses of → made one jump); the frames of the place left do not go to the page meanwhile
+AIM_NEAR = 1.0              # seconds the player's place may be off the place asked for: it is there
+AIM_WAIT = 2.0              # seconds the place asked for is told without the player getting there
+AIM_FRAMES = 0.7            # seconds the frames of the place left are held back at most
+RATE_MIN, RATE_MAX = 0.25, 3.0      # (v5.44.228) the speeds of the play the player is asked for
+# (v5.44.224) the whole screen left: the page takes its own picture back when the frame the play stands on has been
+# made for it (``picture_moved``) — waited for this long at most, then a moment more for it to reach the page
+MOVED_WAIT = 0.25
+MOVED_SENT_MS = 30
 # A frame for the whole screen is a big JPEG: a computer that cannot make them in time gets smaller ones (the page
 # stretches them) — from the time a frame takes, never smaller than SMALLEST pixels
 SMALLEST = 960 * 540
@@ -375,6 +386,18 @@ class InlineVideo(QObject):
         self._want_until = 0.0                   # till when it is waited for
         self._looping = True
         self._ended = False
+        self._rate = 1.0                         # (v5.44.228) the speed of the play (``_set_rate``)
+        self._aim = None                         # (the place the page asked to jump to, when): see ``AIM_NEAR``
+        self._frames_as_place = False            # the frames' own times are the player's places (looked at each frame)
+        # (v5.44.224) the player on the whole screen: its picture is drawn by the window under the page
+        # (``ui/video_under.UnderVideo``, the page of the window sets it) — the frames go there, not to the page
+        self.under = None
+        self._shown = None                       # the frame given last — to the page or to the window's surface
+        self._moved = None                       # (the play, its frames then, until when, what to call): ``picture_moved``
+        self._moved_timer = QTimer(self)
+        self._moved_timer.setInterval(10)
+        self._moved_timer.timeout.connect(self._moved_look)
+        self._cues = None                        # the subtitles of a file chosen (the maker's too): put on those frames
         self._letting_go: list = []              # (token, threading.Event | None): told once the player let go
         self._dark_since = 0.0                   # it has played without a single frame since then (0 — not so)
         self._dark_said = False                  # … and the page was told it cannot show this file
@@ -440,7 +463,9 @@ class InlineVideo(QObject):
             self._ended = False
             self._want_at = 0.0                  # the person's own jump: the place to start at is not made any more
             self._seek_to = 0.0
-            later(self.player, "setPosition", Q_ARG("qint64", int(max(0.0, float(payload.get("value") or 0)) * 1000)))
+            place = max(0.0, float(payload.get("value") or 0))
+            self._aim = (place, time.monotonic())
+            later(self.player, "setPosition", Q_ARG("qint64", int(place * 1000)))
         elif cmd == "volume":
             self.settings["media_volume"] = max(0, min(100, int(payload.get("value") or 0)))
             self.settings["media_muted"] = False
@@ -450,6 +475,8 @@ class InlineVideo(QObject):
             self.settings["media_muted"] = bool(payload.get("value"))
             self._apply_volume()
             self._save_later.start()
+        elif cmd == "rate":                      # (v5.44.228) the speed of the play, of this video only
+            self._set_rate(float(payload.get("value") or 1.0))
         elif cmd == "size":
             self.maker.target(self.token, int(payload.get("w") or 960), int(payload.get("h") or 540))
         elif cmd == "audio":
@@ -474,6 +501,7 @@ class InlineVideo(QObject):
         self._applied = False
         self._audio_choice = None
         self._sub_choice = None
+        self._cues = None
         self.maker.set_cues(None)
         # (v5.44.106) an episode of «Смотреть»: the program's own address of its stream (core/video_watch) — no file,
         # no subtitle files beside it, nothing to read of it here
@@ -494,8 +522,10 @@ class InlineVideo(QObject):
             self._av1 = False
         self._seek_to = max(0.0, float(start_at or 0))
         self._want_at, self._want_tries, self._want_last, self._want_until = self._seek_to, 0, 0.0, 0.0
+        self._aim, self._frames_as_place = None, False
         self._looping = bool(loop)
         self._ended = False
+        self._set_rate(1.0)                      # (v5.44.228) another video: at its own speed until the page asks
         self.player.setLoops(QMediaPlayer.Loops.Infinite if loop else QMediaPlayer.Loops.Once)
         self.maker.target(token, width, height)
         self._apply_volume()
@@ -511,9 +541,17 @@ class InlineVideo(QObject):
         token, self.token, self.path_key = self.token, "", ""
         self._seek_to = 0.0
         self._want_at = 0.0
+        self._aim = None
         self._ended = False
+        self._shown = None
         self._timer.stop()
+        if self._moved is not None:              # (the page was waiting for a frame of this play: it waits no more)
+            then, self._moved = self._moved[3], None
+            self._moved_timer.stop()
+            then()
         self.maker.target("")
+        if self.under is not None:
+            self.under.clear()                   # the play is over: its last frame is not left under the page
         if not now:
             later(self.player, "stop")
             later(self.player, "setSource", Q_ARG(QUrl, QUrl()))
@@ -546,8 +584,70 @@ class InlineVideo(QObject):
 
     # ── internals ───────────────────────────────────────────────────────────
     def _frame(self, frame) -> None:
-        if self.token:
+        if not self.token:
+            return
+        stamp = frame.startTime()                # microseconds, -1 when the frame has none
+        if self._aim is None:
+            # the frames' own times are the player's places in this file (not so in a video going round again, whose
+            # frames count on): only then can a frame of the place left be told from one of the place asked for
+            if stamp >= 0:
+                self._frames_as_place = abs(stamp / 1_000_000.0 - max(0, self.player.position()) / 1000.0) <= 0.5
+        elif self._frames_as_place and stamp >= 0:
+            place, since = self._aim
+            passed = time.monotonic() - since
+            if passed <= AIM_FRAMES and not (place - AIM_NEAR <= stamp / 1_000_000.0
+                                             <= place + passed * self._rate + 3.0):
+                return                           # a frame of the place left: the jump's own frames come next
+        self._shown = frame
+        under = self.under
+        if under is not None and under.shown() and not under.take(frame, self._cues):
+            return                               # drawn by the window; one frame a second still goes to the page
+        self.maker.offer(frame)
+
+    def picture_moved(self, then=None) -> None:
+        """(the window's surface for the whole screen was put under the page, or the frames go to the page again)
+        The frame shown last goes to the new place at once: a paused play has no next frame to bring there.
+        ``then`` — called when that frame is with the page (made and sent; or in ``MOVED_WAIT`` whatever came of it):
+        the page takes its own picture back only then."""
+        frame, token = self._shown, self.token
+        under = self.under
+        if token and frame is not None and under is not None and under.on:
+            under.take(frame, self._cues)
+        elif token and frame is not None:
+            seen = RELAY.frames(token)
             self.maker.offer(frame)
+            if then is not None:
+                self._moved = (token, seen, time.monotonic() + MOVED_WAIT, then)
+                self._moved_timer.start()
+                return
+        if then is not None:
+            then()
+
+    def _moved_look(self) -> None:
+        if self._moved is None:
+            self._moved_timer.stop()
+            return
+        token, seen, until, then = self._moved
+        if RELAY.frames(token) <= seen and RELAY.active(token) and time.monotonic() < until:
+            return
+        self._moved = None
+        self._moved_timer.stop()
+        QTimer.singleShot(MOVED_SENT_MS, then)   # (made: a moment for it to reach the page)
+
+    def _set_rate(self, rate: float) -> None:
+        """(v5.44.228) The speed of the play: 1 — as it is, 2 — twice as fast (the sound keeps its pitch where the
+        player can: Qt's «pitch compensation», on by default with FFmpeg).  Asked of the player through the window's
+        event loop, as every command of Qt Multimedia (rule 15)."""
+        rate = max(RATE_MIN, min(RATE_MAX, float(rate) if rate == rate else 1.0))
+        if abs(rate - self._rate) < 0.001:
+            return
+        if self._aim is not None:                # the jump asked for goes on from where it is by now, at the new speed
+            place, since = self._aim
+            now = time.monotonic()
+            playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            self._aim = (place + ((now - since) * self._rate if playing else 0.0), now)
+        self._rate = rate
+        later(self.player, "setPlaybackRate", Q_ARG("qreal", rate))
 
     def _apply_volume(self) -> None:
         try:
@@ -688,6 +788,7 @@ class InlineVideo(QObject):
             return
         number = int(choice) if choice.isdigit() else -1
         self._sub_choice = str(number)
+        self._cues = None
         self.maker.set_cues(None)
         if setter is not None:
             setter.subtitle(number)
@@ -700,6 +801,7 @@ class InlineVideo(QObject):
         if isinstance(got, str):
             RELAY.set_state(token, subtitle_error=got)
         else:
+            self._cues = got
             self.maker.set_cues(got)
 
     def _publish(self) -> None:
@@ -708,10 +810,19 @@ class InlineVideo(QObject):
         self._check_start()
         self._check_picture()
         status = self.player.mediaStatus()
-        RELAY.set_state(self.token, ended=self._ended,
-                        playing=self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState,
-                        position=max(0, self.player.position()) / 1000.0,
-                        duration=max(0, self.player.duration()) / 1000.0,
+        playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        position = max(0, self.player.position()) / 1000.0
+        duration = max(0, self.player.duration()) / 1000.0
+        if self._aim is not None:                # a jump asked for: the player is there — or the place asked for
+            place, since = self._aim
+            passed = time.monotonic() - since
+            expected = place + (passed * self._rate if playing else 0.0)
+            if abs(position - expected) <= AIM_NEAR or passed > AIM_WAIT:
+                self._aim = None
+            else:
+                position = min(expected, duration) if duration > 0 else expected
+        RELAY.set_state(self.token, ended=self._ended, playing=playing, rate=self._rate,
+                        position=position, position_at=time.time(), duration=duration,
                         volume=int(round(self.audio.volume() * 100)), muted=bool(self.audio.isMuted()),
                         ready=status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia,
                                          QMediaPlayer.MediaStatus.BufferingMedia, QMediaPlayer.MediaStatus.EndOfMedia))

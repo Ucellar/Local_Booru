@@ -1,11 +1,12 @@
 """Danbooru 2 API: danbooru.donmai.us, booru.allthefallen.moe (ATF), aibooru, lolibooru."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import re
 import threading
 import time
-from urllib.parse import urljoin
+from urllib.parse import urlencode, urljoin
 
 from core import site_agent
 from core.parser.models import Post
@@ -38,7 +39,7 @@ class DanbooruSite(Site):
             self.host = "danbooru.donmai.us"
             self.aliases = ("donmai.us", "safebooru.donmai.us")
             self.root = "https://danbooru.donmai.us"
-        self.is_atf = "allthefallen" in self.host
+        self.is_atf = self.host == "booru.allthefallen.moe"
 
     # ── auth/headers ────────────────────────────────────────────────────────
     def _headers(self) -> dict:
@@ -236,9 +237,43 @@ class DanbooruSite(Site):
     can_search_tags = True
 
     def search_tags(self, query: str, page: int = 0, limit: int = 40) -> list:
-        data = self._api(f"{self.root}/posts.json",
-                         {"tags": query, "limit": max(1, min(self.tag_page_max, limit)), "page": int(page) + 1})
+        url = f"{self.root}/posts.json"
+        params = {"tags": query, "limit": max(1, min(self.tag_page_max, limit)), "page": int(page) + 1}
+        if self.is_atf:
+            data = self.get_json(url, params=params, headers=self._headers(), auth=self._auth(),
+                                 accept_text=True, verification_html=_is_atf_challenge)
+            if isinstance(data, TextBody):
+                raise SiteUnavailable("ATF вернул текстовую страницу вместо списка постов JSON", transient=False)
+        else:
+            data = self._api(url, params)
         return [(post, raw) for raw in post_dicts(data) for post in [self.parse(raw)] if post]
+
+    def browser_search_path(self, query: str, page: int, limit: int) -> str | None:
+        if site_agent.is_own(self.host):      # Danbooru's rules: its API never with a browser's agent (rule 18)
+            return None
+        return "/posts.json?" + urlencode({"tags": query, "limit": max(1, min(self.tag_page_max, int(limit))),
+                                           "page": int(page) + 1})
+
+    login_path = "/session/new"
+
+    def browser_page_path(self, query: str) -> str:
+        return "/posts?" + urlencode({"tags": query})
+
+    def browser_check(self, html: str, url: str = "") -> bool:
+        return _is_atf_challenge(html)
+
+    def window_cookies(self, cookies: list) -> list:
+        """With the person's API key the site's sign-in cookie stays out: «Requests can't include both an API key and a
+        login cookie» (Danbooru's code — ATF, AIBooru, Lolibooru run it too)."""
+        if not self._auth():
+            return list(cookies)
+        return [c for c in cookies if not str(c.get("name") or "").endswith("_session")]
+
+    def browser_auth_header(self) -> dict | None:
+        auth = self._auth()
+        if auth is None or site_agent.is_own(self.host):
+            return None
+        return {"Authorization": "Basic " + base64.b64encode(":".join(auth).encode("utf-8")).decode("ascii")}
 
     def parse(self, raw: dict) -> Post | None:
         if not isinstance(raw, dict) or not raw.get("id"):

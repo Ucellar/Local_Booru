@@ -18,7 +18,10 @@ def register(router) -> None:
     router.add("GET", r"/api/grab/card", grab_card)
     router.add("POST", r"/api/grab/search", grab_search)
     router.add("POST", r"/api/grab/more", grab_more)
+    router.add("POST", r"/api/grab/retry-site", grab_retry_site)
+    router.add("POST", r"/api/grab/site-page", grab_site_page)
     router.add("POST", r"/api/grab/progress", grab_progress)
+    router.add("POST", r"/api/grab/refresh-session", grab_refresh_session)
     router.add("POST", r"/api/grab/download", grab_download)
     router.add("POST", r"/api/grab/hide", grab_hide)
     router.add("POST", r"/api/grab/owned", grab_owned)
@@ -78,6 +81,8 @@ def grab_page(req: Request) -> Response:
   {"" if query else _GRAB_TIPS}
   <div class="result-bar grab-result-bar">
     <p class="result-count grab-status" role="status" aria-live="polite"></p>
+    <span class="grab-site-retries"></span>
+    <button type="button" class="link" data-action="grab-retry-previews" hidden>Повторить превью</button>
     <div class="thumb-sizes" role="group" aria-label="Размер превью" hidden>{sizes}</div>
   </div>
   <div class="select-bar" hidden>
@@ -143,13 +148,15 @@ def _card_json(card: dict, search=None) -> dict:
     first = card["entries"][0]
     sized = next((e for e in card["entries"] if e.get("width") and e.get("height")), first)
     tags = [[name, category] for category, names in _merged_groups(card) for name in names]
-    return {"key": card["key"], "url": first.get("url") or "", "post": str(first.get("post_id") or ""),  # (v5.44.122)
+    data = {"key": card["key"], "url": first.get("url") or "", "post": str(first.get("post_id") or ""),  # (v5.44.122)
             "sites": [e.get("label") or e["site"] for e in card["entries"]],
+            "site_hosts": list(dict.fromkeys(e["site"] for e in card["entries"])),
             "owned": card.get("owned") or "", "image_id": int(card.get("image_id") or 0),
             "w": int(sized.get("width") or 0), "h": int(sized.get("height") or 0), "ext": first.get("ext") or "",
             "video": bool(first.get("video")), "rating": first.get("rating") or "",
             "original": any(e.get("original") for e in card["entries"]), "tags": tags[:150],
             "blocked": search.blocked_tags(card) if search is not None and search.single else []}
+    return data
 
 
 def _batch(search, result: dict) -> dict:
@@ -204,11 +211,48 @@ def grab_more(req: Request) -> Response:
     return Response.json(_batch(search, search.more(wait=.2 if body.get("partial") is True else None)))
 
 
+def grab_retry_site(req: Request) -> Response:
+    body = req.json()
+    search, error = _search_or_error(body)
+    if error:
+        return error
+    try:
+        batch = search.more(wait=.2, retry_host=str(body.get("site") or ""), retry_settings=req.settings)
+    except ValueError as exc:
+        return Response.json({"ok": False, "error": str(exc)}, 409)
+    return Response.json(_batch(search, batch))
+
+
+def grab_site_page(req: Request) -> Response:
+    from webui.pages.api import tab_of
+    body = req.json()
+    search, error = _search_or_error(body)
+    if error:
+        return error
+    try:
+        batch = search.open_site_page(str(body.get("site") or ""), tab_of(req))
+    except ValueError as exc:
+        return Response.json({"ok": False, "error": str(exc)}, 409)
+    return Response.json(_batch(search, batch))
+
+
 def grab_progress(req: Request) -> Response:
     search, error = _search_or_error(req.json())
     if error:
         return error
     return Response.json(_batch(search, search.progress()))
+
+
+def grab_refresh_session(req: Request) -> Response:
+    body = req.json()
+    search, error = _search_or_error(body)
+    if error:
+        return error
+    site = search.site(body.get("site"))
+    if site is None:
+        return Response.json({"ok": False, "error": "Этот сайт не выбран для поиска"}, 400)
+    search.http.renew_cookies(site.host)
+    return Response.json({"ok": True})
 
 
 def grab_media(req: Request) -> Response:
@@ -219,7 +263,9 @@ def grab_media(req: Request) -> Response:
     try:
         data, ctype = media(search, req.arg("k"), "sample" if req.arg("v") == "sample" else "preview")
     except MediaError as exc:
-        return Response.json({"ok": False, "error": str(exc)}, exc.status)
+        failure = Response.json({"ok": False, "error": str(exc)}, exc.status)
+        failure.headers["Cache-Control"] = "no-store"
+        return failure
     return Response(200, data, ctype, {"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"})
 
 

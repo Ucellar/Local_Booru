@@ -30,8 +30,13 @@ from pathlib import Path
 
 _LOG = logging.getLogger("local_booru.video")
 
-VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".3gp", ".3g2", ".mkv", ".webm", ".avi", ".flv", ".wmv", ".asf",
-              ".ts", ".m2ts", ".mts", ".mpg", ".mpeg", ".ogv"}
+VIDEO_MIME_TYPES = {
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".3gp": "video/3gpp",
+    ".3g2": "video/3gpp2", ".mkv": "video/x-matroska", ".webm": "video/webm", ".avi": "video/x-msvideo",
+    ".flv": "video/x-flv", ".wmv": "video/x-ms-wmv", ".asf": "video/x-ms-asf", ".ts": "video/mp2t",
+    ".m2ts": "video/mp2t", ".mts": "video/mp2t", ".mpg": "video/mpeg", ".mpeg": "video/mpeg", ".ogv": "video/ogg",
+}
+VIDEO_EXTS = frozenset(VIDEO_MIME_TYPES)
 MAX_MOOV = 96 * 1024 * 1024          # a moov box bigger than this is not read into memory
 MKV_TAIL = 4 * 1024 * 1024           # the end of a Matroska file looked at for its last cluster
 UNKNOWN = -1.0                        # images.duration of a video whose length could not be told

@@ -84,7 +84,7 @@
 .m-job-log { max-height: 30vh; margin: 0; overflow: auto; color: var(--text); font-size: 11.5px; white-space: pre-wrap;
   overflow-wrap: anywhere; }
 
-.m-tile .m-why {
+.m-tile .m-why, .m-tile .m-caption {
   position: absolute;
   left: 4px;
   bottom: 4px;
@@ -141,3 +141,14 @@
 .m-actbar .m-button:disabled { opacity: 0.55; }
 .m-choosing .m-main { padding-bottom: calc(var(--tabs) + env(safe-area-inset-bottom, 0px) + 80px); }
 .m-choosing .m-note { bottom: calc(var(--tabs) + env(safe-area-inset-bottom, 0px) + 76px); }
+.m-remote-set { margin: 16px 0; }
+.m-remote-set h2 { margin: 0 0 8px; font-size: 1rem; }
+.m-remote-set .post-set-thumbs { display: flex; gap: 8px; overflow-x: auto; }
+.m-remote-set .post-set-item { flex: 0 0 64px; }
+.m-remote-set .post-set-item a { display: block; position: relative; }
+.m-remote-set .post-set-item img { display: block; width: 64px; height: 64px; object-fit: cover; border-radius: 6px; }
+.m-remote-set .post-set-api, .m-remote-set .post-set-play { position: absolute; padding: 2px 4px; color: #fff; background: #24262f; }
+.m-remote-set .post-set-api { top: 0; right: 0; }
+.m-remote-set .post-set-play { bottom: 0; left: 0; }
+.m-remote-actions button { min-height: 44px; margin-top: 8px; }
+.m-remote-set .post-set-download-status { display: block; overflow-wrap: anywhere; }

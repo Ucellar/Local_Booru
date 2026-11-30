@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import threading
 
 from webui import data
 from webui.html import esc, url
@@ -35,6 +36,9 @@ def register(router) -> None:
     router.add("GET", r"/post/remote", remote_post)
     router.add("POST", r"/api/sets/remote/download", remote_download)
     router.add("GET", r"/api/sets/remote/task", remote_task)
+    router.add("POST", r"/api/sets/remote/download-all", remote_download_all)
+    router.add("GET", r"/api/sets/remote/batch", remote_batch)
+    router.add("POST", r"/api/sets/remote/batch/stop", remote_batch_stop)
     router.add("POST", r"/api/sets/remove", remove)
     router.add("POST", r"/api/sets/dissolve", dissolve)
     router.add("POST", r"/api/sets/move", move)
@@ -67,6 +71,7 @@ def plural(n: int, forms: tuple) -> str:
 
 CARDS = ("карточка", "карточки", "карточек")
 FILES = ("файл", "файла", "файлов")
+NO_ORIGINAL = "Сайт не указал оригинал файла. Доступное превью можно посмотреть здесь."
 TILES = ("плитка", "плитки", "плиток")
 PAGES = ("страница", "страницы", "страниц")
 
@@ -136,6 +141,29 @@ def card_family(settings: dict, image_id: int) -> dict | None:
     return found if found is not None else lone(settings, image_id)
 
 
+def _download_controls() -> str:
+    return (' <button type="button" class="post-set-download" hidden>Скачать всю сборку</button>'
+            ' <button type="button" class="post-set-stop" hidden>Остановить</button>'
+            ' <span class="post-set-download-status" role="status"></span>')
+
+
+def phone_box(req: Request, image_id: int, ctx: dict, index: int) -> str:
+    if not enabled(req.settings):
+        return ""
+    try:
+        found = card_family(req.settings, image_id)
+    except sqlite3.Error as exc:
+        _LOG.debug("set of %s: %s", image_id, exc)
+        return ""
+    if not remote_enabled(req.settings, found):
+        return ""
+    remote = url(f"/api/post/{image_id}/sets/remote", i=index if index >= 0 else None, **ctx)
+    return (f'<section class="post-sets m-remote-set" data-set="{int(found["id"])}" data-post="{image_id}" '
+            f'data-remote="{esc(remote)}" data-phone="1" hidden aria-label="Части сборки с сайта">'
+            f'<h2>Части сборки с сайта</h2><p class="post-set-missing" hidden></p>'
+            f'<div class="post-set-thumbs"></div><div class="m-remote-actions">{_download_controls()}</div></section>')
+
+
 # ── the box over the picture ───────────────────────────────────────────────────────────
 def box_html(req: Request, image_id: int, ctx: dict, index: int, *, remote_current: str = "") -> str:
     """The card's сборка over its picture ("" — no сборка, or switched off).  Drawn here; post_sets.js hides it,
@@ -185,6 +213,7 @@ def box_html(req: Request, image_id: int, ctx: dict, index: int, *, remote_curre
     if remote_enabled(req.settings, found):
         remote = (f' data-remote="{esc(url(f"/api/post/{int(image_id)}/sets/remote", i=index if index >= 0 else None, **ctx))}"'
                   + (f' data-remote-current="{esc(remote_current)}"' if remote_current else ""))
+    download_all = _download_controls() if remote else ""
     edit = "" if alone else (
         f'<span class="post-set-edit-wrap"> · <button type="button" class="link post-set-edit" aria-pressed="false">'
         f'изменить</button></span>')
@@ -206,7 +235,7 @@ def box_html(req: Request, image_id: int, ctx: dict, index: int, *, remote_curre
         f'data-post="{int(image_id)}" data-kind="{esc(found["kind"])}"{remote}{waiting} aria-label="Сборка">'
         f'<p class="post-set-head"><span class="post-set-what">{esc(headline(found, int(image_id)))}</span>'
         f'{mine}<span class="post-set-place"> · {found["index"] + 1} из {count}</span>'
-        f'<span class="post-set-missing" hidden></span>{grab_html} '
+        f'<span class="post-set-missing" hidden></span>{download_all}{grab_html} '
         f'<button type="button" class="link post-set-toggle" aria-expanded="{"false" if hidden else "true"}">'
         f'{"показать »" if hidden else "« скрыть"}</button>{edit}</p>'
         f'<div class="post-set-thumbs">{"".join(items)}</div>{tools}'
@@ -396,7 +425,13 @@ def remote_tiles(req: Request) -> Response:
                 f'<img src="{esc(_remote_media(fam, card, "preview"))}" alt="" loading="lazy" decoding="async">{video}'
                 f'<span class="post-set-api" aria-label="с сайта, через API">api</span></a></div>')
         tiles.append({"key": card["key"], "before": before, "html": html})
-    answer = {"ok": True, "tiles": tiles, "missing": len(missing), "site": fam.site}
+    downloadable = sum(set_remote.original_entry(card) is not None for card in missing)
+    answer = {"ok": True, "tiles": tiles, "missing": len(missing), "downloadable": downloadable,
+              "site": fam.site, "family": fam.key}
+    with _BATCH_LOCK:
+        batch = _BATCHES.get(fam.key)
+        if batch and batch["status"] in ("running", "stopping"):
+            answer["batch"] = {"ok": True, **_batch_status(batch)}
     notes = list(getattr(fam, "notes", []) or [])
     if notes and not tiles:
         answer["note"] = "; ".join(notes)
@@ -515,13 +550,13 @@ def remote_post(req: Request) -> Response:
     number = set_remote.post_id_of(card, fam.site)
     picture = _remote_viewer(fam, card, entry)
     blocked = search.blocked_tags(card)
-    can = bool(entry.get("original") or entry.get("sample"))
+    can = set_remote.original_entry(card) is not None
     if blocked:
         action = (f'<span class="remote-note">У поста теги из блоклиста подписок и «Галереи (booru)» '
                   f'({esc(", ".join(blocked[:6]))})'
                   ' — такой пост не скачивается.</span>')
     elif not can:
-        action = '<span class="remote-note">Сайт не даёт этот файл — скачивать нечего.</span>'
+        action = f'<span class="remote-note">{esc(NO_ORIGINAL)}</span>'
     else:
         action = (f'<button type="button" class="remote-download" data-f="{esc(fam.key)}" data-k="{esc(card["key"])}">'
                   f'Скачать</button>')
@@ -579,46 +614,182 @@ def remote_download(req: Request) -> Response:
     if not downloads_enabled(req.settings):
         return Response.json({"ok": False, "error": "Скачивание новых файлов в этой сессии выключено "
                               "(«Настройки» → «Скачивание»)"}, 409)
+    item = set_remote.import_item(card)
+    if item is None:
+        return Response.json({"ok": False, "error": NO_ORIGINAL}, 409)
     manager = import_manager(req.settings)
     if manager is None:
         return Response.json({"ok": False, "error": "Импорт не запущен — перезапустите программу"}, 503)
-    answer = manager.submit(set_remote.import_item(card))
+    answer = manager.submit(item)
     if not answer.get("ok") or not answer.get("task_id"):
         return Response.json({"ok": False, "error": f"Не принято: {answer.get('error') or 'неизвестно почему'}"}, 400)
     _join_when_done(req.settings, manager, str(answer["task_id"]), fam)
     return Response.json({"ok": True, "task": answer["task_id"]})
 
 
+_BATCHES: dict = {}                  # family key -> progress of its latest collection download
+_BATCH_LOCK = threading.Lock()
+_BATCH_KEEP = 48
+
+
+def _batch_status(batch: dict) -> dict:
+    return {**batch, "errors": list(batch["errors"])}
+
+
+def remote_download_all(req: Request) -> Response:
+    """Queue all missing parts, including the parts beyond the strip's tile limit."""
+    from core import set_remote
+    from core.browser_companion_api import import_manager
+    from core.download_policy import downloads_enabled
+    if not enabled(req.settings) or not req.settings.get("card_sets_remote", True) or not downloads_enabled(req.settings):
+        return Response.json({"ok": False, "error": "Скачивание частей сборки выключено в настройках"}, 409)
+    key = str(req.json().get("f") or "")
+    with _BATCH_LOCK:
+        current = _BATCHES.get(key)
+        if current and current["status"] in ("running", "stopping"):
+            return Response.json({"ok": True, **_batch_status(current)})
+    fam, error = _family(req, key)
+    if error:
+        return error
+    if fam.error and not fam.cards:
+        return Response.json({"ok": False, "error": fam.error}, 409)
+    manager = import_manager(req.settings)
+    if manager is None:
+        return Response.json({"ok": False, "error": "Импорт не запущен — перезапустите программу"}, 503)
+    missing = fam.missing()
+    cards = {card["key"]: card for card in missing if set_remote.original_entry(card) is not None}
+    if missing and not cards:
+        return Response.json({"ok": False, "error": NO_ORIGINAL}, 409)
+    with _BATCH_LOCK:
+        current = _BATCHES.get(key)
+        if current and current["status"] in ("running", "stopping"):
+            return Response.json({"ok": True, **_batch_status(current)})
+        batch = {"status": "running" if cards else "done", "total": len(cards), "downloaded": 0,
+                 "skipped": 0, "failed": 0, "errors": []}
+        _BATCHES.pop(key, None)
+        _BATCHES[key] = batch
+        for old_key, old in list(_BATCHES.items()):
+            if len(_BATCHES) <= _BATCH_KEEP:
+                break
+            if old is not batch and old["status"] in ("done", "cancelled"):
+                _BATCHES.pop(old_key)
+        status = _batch_status(batch)
+    if cards:
+        threading.Thread(target=_run_batch, args=(req.settings, manager, fam, cards, batch),
+                         name="set-download-all", daemon=True).start()
+    return Response.json({"ok": True, **status})
+
+
+def _run_batch(settings: dict, manager, fam, cards: dict, batch: dict) -> None:
+    from core import set_remote
+    from core.download_policy import downloads_enabled
+    from core.redaction import sanitize_text
+
+    try:
+        for key, card in cards.items():
+            with _BATCH_LOCK:
+                if batch["status"] == "stopping":
+                    break
+            failure = ""
+            outcome = "failed"
+            try:
+                search, _card = fam.find(key)
+                search.refresh_owned()
+                blocked = search.blocked_tags(card)
+                if card.get("owned") in ("file", "post"):
+                    outcome = "skipped"
+                elif blocked:
+                    failure = "теги из блоклиста: " + ", ".join(blocked[:8])
+                elif not downloads_enabled(settings):
+                    failure = "скачивание выключено в этой сессии"
+                else:
+                    item = set_remote.import_item(card)
+                    if item is None:
+                        failure = "сайт не указал оригинал файла"
+                    else:
+                        with _BATCH_LOCK:
+                            if batch["status"] == "stopping":
+                                break
+                            answer = manager.submit(item)
+                        task = str(answer.get("task_id") or "")
+                        if not answer.get("ok") or not task:
+                            failure = str(answer.get("error") or "импорт не принят")
+                        else:
+                            state = manager.wait_task(task, timeout=3600)
+                            if state.get("status") == "done":
+                                _join_result(settings, task, fam, state)
+                                outcome = "downloaded"
+                            else:
+                                failure = str(state.get("message") or state.get("status") or "импорт не завершён")
+            except Exception as exc:
+                failure = str(exc) or type(exc).__name__
+            with _BATCH_LOCK:
+                batch[outcome] += 1
+                if failure and len(batch["errors"]) < 10:
+                    number = set_remote.post_id_of(card, fam.site)
+                    batch["errors"].append(f"#{number}: {sanitize_text(failure)[:240]}")
+    finally:
+        with _BATCH_LOCK:
+            batch["status"] = "cancelled" if batch["status"] == "stopping" else "done"
+
+
+def remote_batch(req: Request) -> Response:
+    with _BATCH_LOCK:
+        batch = _BATCHES.get(req.arg("f"))
+        if batch is None:
+            return Response.json({"ok": False, "error": "Нет такой загрузки"}, 404)
+        return Response.json({"ok": True, **_batch_status(batch)})
+
+
+def remote_batch_stop(req: Request) -> Response:
+    with _BATCH_LOCK:
+        batch = _BATCHES.get(str(req.json().get("f") or ""))
+        if batch is None:
+            return Response.json({"ok": False, "error": "Нет такой загрузки"}, 404)
+        if batch["status"] == "running":
+            batch["status"] = "stopping"
+        return Response.json({"ok": True, **_batch_status(batch)})
+
+
 _JOINS: dict = {}                       # task id -> where the card it became went: {"set", "how"} (v5.44.10)
 _JOINS_MAX = 200
+_JOINS_LOCK = threading.Lock()
 
 
 def _join_when_done(settings: dict, manager, task_id: str, fam) -> None:
     """The card a «Скачать» became goes into its сборка as soon as it is in the library (``card_sets.join_part``; a
     family of a lone card — the сборки built again at once), not at the next build three minutes later."""
-    import threading
+    def run() -> None:
+        try:
+            state = manager.wait_task(task_id, timeout=3600)
+        except Exception as exc:
+            _LOG.warning("a part of a сборка could not be tracked: %s", exc)
+            state = {}
+        _join_result(settings, task_id, fam, state)
+    threading.Thread(target=run, name="set-part-join", daemon=True).start()
+
+
+def _join_result(settings: dict, task_id: str, fam, state: dict) -> None:
     from core import card_sets, set_remote
     set_id = set_remote.parse_parts_key(fam.key)
     site = str(getattr(fam, "site", "") or "")
 
-    def run() -> None:
-        joined = {"set": 0, "how": ""}
-        try:
-            state = manager.wait_task(task_id, timeout=3600)
-            image_id = data.image_id_by_path(settings, str(state.get("result_path") or "")) \
-                if str(state.get("status") or "") == "done" else 0
-            if image_id and set_id:
-                joined = card_sets.join_part(settings, set_id, image_id, site=site)
-            elif image_id:
-                card_sets.rebuild(settings, force=True, wait=60)
-                joined = {"set": card_sets.set_id_of(settings, image_id), "how": "rules"}
-        except Exception as exc:  # the card stays in the library; the next build of the сборки looks at it
-            _LOG.warning("a part of a сборка downloaded, not put into it: %s", exc)
-        finally:
+    joined = {"set": 0, "how": ""}
+    try:
+        image_id = data.image_id_by_path(settings, str(state.get("result_path") or "")) \
+            if str(state.get("status") or "") == "done" else 0
+        if image_id and set_id:
+            joined = card_sets.join_part(settings, set_id, image_id, site=site)
+        elif image_id:
+            card_sets.rebuild(settings, force=True, wait=60)
+            joined = {"set": card_sets.set_id_of(settings, image_id), "how": "rules"}
+    except Exception as exc:  # the next build of the сборки looks at it
+        _LOG.warning("a part of a сборка downloaded, not put into it: %s", exc)
+    finally:
+        with _JOINS_LOCK:
             _JOINS[task_id] = joined
             while len(_JOINS) > _JOINS_MAX:
                 _JOINS.pop(next(iter(_JOINS)))
-    threading.Thread(target=run, name="set-part-join", daemon=True).start()
 
 
 TASK_WORDS = {"queued": "в очереди", "waiting": "ждёт", "running": "скачивается", "done": "готово",

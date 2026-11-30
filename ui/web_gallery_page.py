@@ -126,6 +126,25 @@ def _open_in_tabs(url, *, background: bool, settings_provider) -> bool:
         return False
 
 
+def _drop_disk_cache(folder) -> None:
+    """(v5.44.229) The browser's cache of pages left on the disk by the versions before (``<cache>/webview/cache/
+    Cache``): removed in a thread of its own — nothing reads it any more.  Only that folder: the other things the
+    browser keeps beside it (compiled scripts, the graphics card's shaders) are its own."""
+    import shutil
+    import threading
+    from pathlib import Path
+    old = Path(folder) / "Cache"
+
+    def run() -> None:
+        try:
+            if old.is_dir():
+                shutil.rmtree(old, ignore_errors=True)
+                _LOG.info("the pages' old cache on the disk removed: %s", old)
+        except OSError as exc:
+            _LOG.info("the pages' old cache on the disk not removed: %s", exc)
+    threading.Thread(target=run, name="webview-cache-drop", daemon=True).start()
+
+
 _PROFILE = None            # the gallery's one web profile for the program run
 _DOWNLOADS = None          # weak reference to the gallery page that asks where a download goes
 
@@ -143,6 +162,16 @@ def _shared_profile(page: "WebGalleryPage"):
         profile = QWebEngineProfile("LocalBooruGallery", QApplication.instance())
         profile.setPersistentStoragePath(str(storage))
         profile.setCachePath(str(storage / "cache"))
+        # (v5.44.229) What the pages take from the program's own server is kept in memory, not in the browser's
+        # cache on the disk: every picture looked at was written there a second time (the server gives it from the
+        # disk anyway), under an address with this run's port — the next run could not even use it; the cache grew
+        # to its limit, was read at every start, and after a program that was killed the browser threw it away
+        # whole («Critical error found» in the owner's console, 28.11.2026) while the first page waited.
+        try:
+            profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
+            _drop_disk_cache(storage / "cache")
+        except (AttributeError, RuntimeError) as exc:
+            _LOG.warning("the pages' cache stays on the disk: %s", exc)
         profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies)
         profile.downloadRequested.connect(_download_requested)
         _PROFILE = profile
@@ -195,6 +224,19 @@ def _download_requested(download) -> None:
     page._on_download(download, owner)
 
 
+def address_of(url) -> str:
+    """The path and the query of a page's address as the program's server reads them (percent-encoded) — what
+    ``core.window_place`` keeps; "" for no address and for one that is not the program's."""
+    try:
+        if not _gallery_url(url):
+            return ""
+        encoded = QUrl.ComponentFormattingOption.FullyEncoded
+        path, query = url.path(encoded), url.query(encoded)
+    except (AttributeError, TypeError):
+        return ""
+    return path + ("?" + query if query else "")
+
+
 class WebGalleryPage(QWidget):
     """The program window's content; ``open_path("/posts?tags=...")`` shows any address of its pages."""
 
@@ -207,6 +249,8 @@ class WebGalleryPage(QWidget):
         self._loaded = False
         self._player = None
         self._inline = None              # the video played inside the page (ui/video_inline.py), made when first asked
+        self._under = None               # (v5.44.224) its picture on the whole screen, drawn under the page (ui/video_under.py)
+        self._holder = None
         self._screen = False
         self._screen_was = None
         lay = QVBoxLayout(self)
@@ -226,6 +270,7 @@ class WebGalleryPage(QWidget):
         # The web view and, while a video plays, the native player take turns in the same place
         # (a native video window over a web view misbehaves, so they never overlap).
         holder = QWidget(self)
+        self._holder = holder
         self._layers = QStackedLayout(holder)
         self._layers.addWidget(self._view)
         # ⛶ of the page's player: the window is full screen for it (booru.js ``setFull`` puts the player over the page)
@@ -233,6 +278,12 @@ class WebGalleryPage(QWidget):
         self._screen_was = None          # the window's state before (None — it was full screen already: F11)
         self._f11_was_maximized = False  # F11: the window was maximized before (back so)
         self._screen_claimed = False     # the page shown now said it has the player on the whole screen
+        # one check of that for the page loaded last: a page that begins to load, or the screen given back, calls it
+        # off (a check left from the page before fired between the next page's start and its word — and the window
+        # left the whole screen under an episode asked for twice in a row)
+        self._screen_timer = QTimer(self)
+        self._screen_timer.setSingleShot(True)
+        self._screen_timer.timeout.connect(self._screen_check)
         self._view.loadStarted.connect(self._load_started)
         self._view.loadFinished.connect(self._load_finished)
         lay.addWidget(holder)
@@ -366,9 +417,10 @@ class WebGalleryPage(QWidget):
             window.showFullScreen()
 
     # ── ⛶: the page's own player over the whole screen ─────────────────────────
-    def video_screen(self, on: bool) -> None:
+    def video_screen(self, on: bool, own: bool = False) -> None:
         """The page put its player over itself (``on``) or took it back: the window goes full screen for it — and
-        back to the state it had (maximized or not; full screen by F11 stays so)."""
+        back to the state it had (maximized or not; full screen by F11 stays so).  ``own`` — the player is the
+        program's own (not the browser's ``<video>`` of a site's series): the window draws its picture itself."""
         if not on:
             self._screen_leave()
             return
@@ -376,6 +428,7 @@ class WebGalleryPage(QWidget):
             return
         self._screen_claimed = True
         if self._screen:
+            self._under_set(own)                 # (the next episode's page: it is told the picture is the window's)
             return
         window = self.window()
         self._screen = True
@@ -386,14 +439,70 @@ class WebGalleryPage(QWidget):
         else:
             self._screen_was = window.windowState()
             window.showFullScreen()
+        self._under_set(own)
 
     def screen_on(self) -> bool:
         return self._screen
+
+    # ── (v5.44.224) the player on the whole screen: the window draws its picture itself, under the page ──
+    def _under_set(self, on: bool) -> None:
+        """While the page's player has the whole screen its picture is the window's own (``ui/video_under.py``: the
+        frames never go through the window's browser — no half-drawn frames, no JPEG); the page is told and draws
+        only its bar and buttons over it.  Not wanted or not possible here — the page's own picture as before."""
+        if self._view is None:
+            return
+        if on:
+            from ui import video_under
+            if not video_under.wanted(getattr(self.mw, "settings", None)):
+                return
+            if self._under is None:
+                self._under = video_under.UnderVideo(self._holder, self._view)
+                self._under.told = self._tell_under
+            if not self._under.show():
+                return
+            if self._inline is not None:
+                self._inline.under = self._under
+                self._inline.picture_moved()     # (a paused play: the frame it stands on, at once)
+            if not self._under.covering():       # (the next episode's page; a page just made full screen is told when
+                self._tell_under()               # the surface has gone under it: ``UnderVideo.settle``)
+        elif self._under is not None and self._under.on:
+            # the surface covers the page (``UnderVideo.hide``) while the frames go to the page again — the one the
+            # play stands on at once — and the page takes its own picture back; when the page has drawn itself so
+            # (``under_drawn``), the surface is taken away
+            going_on = self._inline is not None and bool(self._inline.token)     # (else: another page, no play)
+            self._under.hide(cover=going_on)
+            if going_on:
+                self._inline.picture_moved(then=self._tell_under)
+            else:
+                self._tell_under()
+
+    def _tell_under(self) -> None:
+        """The page is told whether its player's picture is the window's (booru.js ``under``).  Told that it is not,
+        it answers when it has drawn itself with its own (``under_drawn``); a page without the program's player says
+        nothing — the window's surface is taken away by itself (``video_under.SETTLE_MS``)."""
+        on = self._under is not None and self._under.on
+        code = ("window.LocalBooru && LocalBooru.nativeVideo && LocalBooru.nativeVideo.under && "
+                f"LocalBooru.nativeVideo.under({'true' if on else 'false'})")
+        try:
+            self._view.page().runJavaScript(code)
+        except RuntimeError as exc:              # the window going away
+            _LOG.debug("the page not told whose picture its player's is: %s", exc)
+
+    def under_drawn(self) -> None:
+        """(the page, through the bridge) It has drawn itself anew — its player over the whole screen, or back in
+        the page with its own picture: the window's surface, over the page meanwhile, takes its place."""
+        if self._under is not None:
+            self._under.settle_soon()
+
+    def under_on(self) -> bool:
+        return self._under is not None and self._under.on
 
     def _screen_leave(self) -> None:
         if not self._screen:
             return
         self._screen = False
+        self._screen_timer.stop()                # (nothing to check: the screen is given back)
+        self._under_set(False)
         self._screen_esc.setEnabled(False)
         was, self._screen_was = self._screen_was, None
         window = self.window()
@@ -425,12 +534,15 @@ class WebGalleryPage(QWidget):
 
     def _load_started(self) -> None:
         self._screen_claimed = False
+        self._screen_timer.stop()                # (the page before is leaving: its check is not this page's)
 
     def _load_finished(self, _ok: bool) -> None:
         """A page loaded while the window was full screen for a player: it goes on so (the next episode says so at
-        once — booru.js) — or, with no player saying so, the window gets its usual size back."""
+        once — booru.js) — or, with no player saying so by ``SCREEN_CLAIM_MS``, the window gets its usual size back."""
         if self._screen:
-            QTimer.singleShot(SCREEN_CLAIM_MS, self._screen_check)
+            self._screen_timer.start(SCREEN_CLAIM_MS)
+            if self.under_on() and not self._under.covering():   # the page that came: its player's picture is the window's
+                self._tell_under()
 
     def _screen_check(self) -> None:
         if self._screen and not self._screen_claimed:
@@ -511,6 +623,7 @@ class WebGalleryPage(QWidget):
                 if not available():
                     raise RuntimeError("в этой установке нет Qt Multimedia")
                 self._inline = InlineVideo(self, self.mw.settings, getattr(self.mw, "save_settings", None))
+                self._inline.under = self._under          # (the whole screen was taken before the first play)
             except Exception as exc:  # no Qt Multimedia, a broken backend: the page offers the other players
                 _LOG.warning("inline video player not made: %s", exc)
                 RELAY.set_state(token, error=f"Встроенный проигрыватель не запустился: {exc}")
@@ -565,13 +678,17 @@ class WebGalleryPage(QWidget):
     def _ensure_loaded(self) -> None:
         if self._loaded or self._view is None:
             return
-        self.open_path("/posts")
+        # (v5.44.227) where the window was closed («Открывать там, где закрыли»), else the gallery
+        from core import window_place
+        self.open_path(window_place.start_address(self.mw.settings) or "/posts")
 
-    def _on_url_changed(self, _url) -> None:
-        """Another page: the video of the old one stops."""
+    def _on_url_changed(self, url) -> None:
+        """Another page: the video of the old one stops; (v5.44.227) the place is remembered for the next start."""
         if self.player_visible():
             self._show_page()
         self._stop_inline()
+        from core import window_place
+        window_place.remember(address_of(url))
 
     def _on_download(self, download, owner=None) -> None:
         from pathlib import Path

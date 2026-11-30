@@ -1,20 +1,18 @@
 """«Скачать с сайта» on the tab «Видео»: the video files a title's page links to directly, downloaded into the video
 folder as a series, with its description and poster («Описание с сайта», ``core/video_meta_import``).
 
-What is taken — only what the page hands out as a plain file:
+Media discovery starts with direct files, playlists, and the links provided by the page:
 
 * the player's own list (``new Playerjs({file:[{file:"https://…/01.mp4", title:"Файл 1"}, …]})`` on DLE sites such
   as hentasis; ``file:"[720p]…mp4,[480p]…mp4"`` — the best one, the others kept in case the site does not give it);
 * ``<video src>``, ``<source src>``, ``og:video``, the page's structured data (``VideoObject.contentUrl``), links to a
   video file;
-* an HLS stream (``.m3u8``) when it is open — its parts put together into one file (``core/video_hls``); an encrypted
-  one is said in words and left alone;
+* an HLS stream (``.m3u8``) — its playlist, audio, and segments are handled by ``core/video_hls``;
 * a series whose episodes are pages of their own (hentaihaven): the episode pages it links to are read too
   (``core/video_episodes``); the page of one episode finds its sister episodes and the series' page, which describes
   the series.
 
-A link the player keeps encoded (``file:"#2…"``), a DASH stream (``.mpd``) and a player of another site in a frame
-(Kodik and the like hide where the video is so that it is not downloaded) are said in words and left alone.
+A static DASH manifest (``.mpd``) supplies the selected video and audio tracks through ``core/video_dash``.
 
 Where they go: the folder of the series whose description came from this page (info.json "source_url"), else a new
 folder named after the title.  When the site says who voiced which file («Файл 1 - озвучка от …, файлы 2,3 - …»),
@@ -33,13 +31,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing
+from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urljoin, urlparse, urlsplit
@@ -77,14 +77,19 @@ SIZE_LOOKUPS = 40              # files whose size is asked when the page is read
 METER_EVERY = 0.4              # seconds between updates of the progress bar
 
 
+EPISODE_WORKERS = 2
+EPISODE_STAGGER = 0.5          # maximum head start for the first episode of a title
+
+
 def restorable_address(address: str) -> bool:
     """Private and signed addresses belong to the live download, never to its saved queue or history."""
     from core.redaction import is_secret_key
+    from core.video_extractor import private_link
     if not address.startswith(("http://", "https://")):
         return False
     try:
         url = urlsplit(address)
-        return bool(url.hostname) and url.username is None and not any(
+        return bool(url.hostname) and url.username is None and not private_link(address) and not any(
             is_secret_key(key) or re.search(r"sig|session|expires|policy", key, re.I)
             for key, _ in parse_qsl(url.query, keep_blank_values=True)
         )
@@ -98,6 +103,34 @@ class DownloadError(Exception):
 
 class _Empty(DownloadError):
     """The site gave nothing for the file (an empty answer, or the connection closed before the first byte)."""
+
+
+class _Unavailable(DownloadError):
+    """A transient server failure before this quality supplied any bytes."""
+
+
+class _DiskError(DownloadError):
+    """Changing the source cannot help this local file or disk error."""
+
+
+def failure_text(value) -> str:
+    """Keep the diagnostic, dropping request credentials, signed URLs and absolute paths."""
+    from core.redaction import sanitize_text
+    if isinstance(value, OSError) and value.strerror:
+        value = value.strerror
+    text = re.sub(r"(?i)(?:\b[a-z][a-z0-9+.-]*:)?//\S+|\bwith url:\s*\S+", "[адрес скрыт]", str(value or ""))
+    text = re.sub(r"""(?i)(?:\b[a-z]:[\\/]|\\\\[\w.-]+\\|(?<![\w/:])/(?![ /]))[^'"\r\n]*""", "[путь скрыт]", text)
+    return " ".join(sanitize_text(text).split())
+
+
+def _failure_label(title: str, group: str) -> str:
+    title, group = failure_text(title)[:160], failure_text(group)[:120]
+    return (title or "Файл") + (f" ({group})" if group else "")
+
+
+def failure_item(title: str, group: str, reason: str) -> dict:
+    """A single safe row for the video download history, including restored selections."""
+    return {"label": _failure_label(title, group), "why": failure_text(reason)[:550] or "Причина не сохранилась"}
 
 
 @dataclass
@@ -114,10 +147,15 @@ class Remote:
     part: int = 0                  # bytes of the part already there
     quality: str = ""              # the player's name for this address («1080p»), when it has qualities
     alts: list = field(default_factory=list)   # [quality, address] of the player's other qualities, the best first
-    stream: str = ""               # "hls" — an HLS stream put together into one file
+    stream: str = ""               # "hls" or "dash" — assemble a manifest's media into one file
     blocked: str = ""              # why it cannot be downloaded (an encrypted stream…) — "" when it can
     length: float = 0.0            # seconds (a stream says it)
     page: str = ""                 # the page it was found on (an episode's page): asked with it as the referrer
+    failure_reason: str = field(default="", init=False, repr=False, compare=False)  # only this attempt
+    failure_local: bool = field(default=False, init=False, repr=False, compare=False)
+    failure_region: tuple[str, str, bool | None] | None = field(default=None, init=False, repr=False, compare=False)
+    site_episode: int | None = None  # number of the episode page that supplied this file
+    direct_reason: str = field(default="", init=False, repr=False, compare=False)  # source's proxy refusal, in memory
 
 
 @dataclass
@@ -152,8 +190,28 @@ class Found:
     after: object = None                           # (*, say, stop) -> dict: done after «Скачать» when asked
                                                    # (``download(merge=True)``: the voice-overs into one file)
 
+    frame_errors: dict = field(default_factory=dict)  # host -> short reason, without URLs or request data
+    single: bool | None = None                      # standalone video for the regular library, from the full offer
+    card_source: str = ""                           # public requested URL, before redirects
+    card_existing: Path | None = None               # canonical file if an earlier import merged or moved it
+    poster_key: str = ""                            # cover already cached during discovery
+    yummy_cover: bool = False                      # only verified YummyAnime artwork may be written automatically
+
+    cover_source: str = ""                         # durable lookup key for official art arriving after discovery
+    asked_installed: str = ""                      # (v5.44.235) why the installed yt-dlp named no video of the page
+                                                   # itself (a page with no player — ``video_embeds.fill``): words
+    listing: int = 0                               # (v5.44.239) the videos of a list of the site (``video_listing``):
+                                                   # its sets — each a folder of its own under ``folder`` (the root)
+    set_pages: dict = field(default_factory=dict)  # a set's folder -> (its title, the page of one of its videos):
+                                                   # the folder's description
+
     def public(self, root: Path) -> dict:
         _look_at_folder(self.folder, self.files, self.had)  # what is in the folder now (a download may have run)
+        if self.single:
+            if self.card_existing and self.card_existing.is_file():
+                self.files[0].have = "whole"
+            elif self.files[0].have == "whole":  # completed bytes still waiting for gallery registration
+                self.files[0].have = ""
         try:
             where = str(self.folder.relative_to(root))
         except ValueError:
@@ -162,6 +220,11 @@ class Found:
         labels = tile_labels(self.files)
         for n, remote in enumerate(self.files):
             item = asdict(remote)
+            item.pop("site_episode")   # shown as the tile's label
+            item.pop("failure_reason")  # errors belong to the completed job, not the next selection of this file
+            item.pop("failure_local")
+            item.pop("failure_region")
+            item.pop("direct_reason")
             item.pop("url")                # the page needs the names; the addresses stay here
             item.pop("page")
             item["alts"] = len(item.pop("alts") or [])
@@ -169,12 +232,13 @@ class Found:
         # (v5.44.142) «новая» — while it is not there: a list shown again after a download into it says «уже есть»
         new = self.new_folder and not self.folder.is_dir()
         from core import video_dubs          # (v5.44.152) the voice-overs of players not taken: by player, with why
-        return {"title": self.title, "folder": where, "new_folder": new, "page_url": self.page.url,
+        return {"title": self.title, "folder": "Длинные видео" if self.single else where, "single": bool(self.single),
+                "new_folder": new, "page_url": self.page.url if restorable_address(self.page.url or "") else "",
                 "streams": self.streams, "hidden": self.hidden, "frames": self.frames, "frame_site": self.frame_site,
                 "episodes": self.episodes, "files": files, "sources": [dict(x) for x in self.sources],
                 "voices": [dict(v) for v in self.voices], "closed": video_dubs.closed_voices(self.voices),
                 "facts": dict(self.facts), "poster": self.poster is not None,
-                "choose": self.choose}
+                "choose": self.choose, "listing": self.listing}
 
 
 _TITLE_NUMBER = re.compile(r"(\d{1,4}(?:\.\d{1,2})?)\s*$")
@@ -189,6 +253,8 @@ def tile_labels(files: list) -> list[str]:
     for n, remote in enumerate(files):
         if remote.kind == "audio":
             labels[n] = "♪"
+        elif remote.site_episode is not None:
+            labels[n] = str(remote.site_episode)
         else:
             groups.setdefault(remote.group, []).append(n)
     for group, places in groups.items():
@@ -282,6 +348,41 @@ def _qualities(value: str) -> list[tuple[str, str]]:
     return [("", value)]
 
 
+_SIZE_IN_NAME = re.compile(r"(?<!\d)(\d{3,4})\s*[x×]\s*(\d{3,4})(?!\d)|(?<!\d)(\d{3,4})p(?![a-z])|(?<![a-z0-9])([248])k(?![a-z])",
+                           re.I)
+_GENERIC_STEM = re.compile(r"(?i)(?:video|movie|file|clip|index|master|sample|play|stream)?[-_ .]*"
+                           r"(?:\d{3,4}\s*[x×]\s*\d{3,4}|\d{3,4}p|[248]k)?")
+
+
+def _height_of(text: str) -> int:
+    """The height a quality's words or a file's address say («3840x2160» → 2160, «1080p», «4K»); 0 — none."""
+    best = 0
+    for m in _SIZE_IN_NAME.finditer(str(text or "")):
+        if m.group(2):
+            best = max(best, min(int(m.group(1)), int(m.group(2))))
+        elif m.group(3):
+            best = max(best, int(m.group(3)))
+        elif m.group(4):
+            best = max(best, {"2": 1440, "4": 2160, "8": 4320}[m.group(4)])
+    return best
+
+
+def _source_qualities(sources: list, page_url: str) -> list[tuple[str, str]]:
+    """(quality, address) of one player's ``<source>`` — the best first: by what the source says of itself
+    (``size``, ``label``, ``res``, ``data-quality``, ``title``), else by its address; not by ``width`` (the size the
+    player is drawn at)."""
+    out = []
+    for n, source in enumerate(sources):
+        address = source.get("src") or source.get("data-src") or ""
+        said = " ".join(str(source.get(key) or "") for key in ("size", "label", "res", "data-res", "data-quality",
+                                                                "title", "data-label"))
+        height = _height_of(said) or (int(said.strip()) if said.strip().isdigit() else 0) or \
+            _height_of(unquote(urlparse(_absolute(address, page_url)).path.rsplit("/", 1)[-1]))
+        out.append((-height, n, f"{height}p" if height else "", address))
+    out.sort()
+    return [(quality, address) for _h, _n, quality, address in out]
+
+
 def _player_entries(html: str) -> list[tuple[int, str, str]]:
     """(place, address, title) of the files of the page's player."""
     out = [(m.start(), m.group(1), m.group(2)) for m in video_meta._FILE_RE.finditer(html or "")]
@@ -356,48 +457,51 @@ def find_files(page, *, meta: dict | None = None) -> tuple[list, int, int, list]
     """(files, streams, hidden, frames) of a page (``SavedPage``): the files it links to directly."""
     html, page_url = page.html or "", page.url or ""
     files: list[Remote] = []
-    streams = hidden = 0
+    hidden = 0
     seen: set = set()
     meta = meta if meta is not None else video_meta.parse_page(html, page_url)
 
-    def add(address: str, title: str = "") -> None:
-        nonlocal streams, hidden
+    def add(address: str, title: str = "", content_type: str = "", choices=None) -> None:
+        nonlocal hidden
         address = str(address or "").strip()
         if address.startswith("#"):                  # Playerjs keeps the address encoded: not ours to open
             hidden += 1
             return
         options = []                                 # (quality, address) of one file, the one to take first
-        hls = []                                     # (quality, address) of HLS streams
-        stream = False
-        for quality, one in _qualities(address):
+        manifests = []                               # (quality, URL, protocol), in quality order
+        mime = str(content_type).partition(";")[0].strip().lower()
+        for quality, one in choices or _qualities(address):
             one = _absolute(one, page_url)
             if not one:
                 continue
             ext = _ext_of(one)
-            if ext == ".m3u8":
+            if ext in STREAMS or mime in ("application/dash+xml", "application/vnd.apple.mpegurl", "application/x-mpegurl"):
                 if one not in seen:
                     seen.add(one)
-                    hls.append((quality, one))
+                    protocol = "dash" if ext == ".mpd" or mime == "application/dash+xml" else "hls"
+                    manifests.append((quality, one, protocol))
                 continue
-            if ext in STREAMS:
-                stream = True
-                continue
-            if ext not in VIDEO_FILES + AUDIO_FILES or one in seen:
+            if ext not in VIDEO_FILES + AUDIO_FILES or (one in seen and not choices):
                 continue
             seen.add(one)
             options.append((quality, one))
-        if not options and hls:                      # an HLS stream: its qualities are inside it
-            quality, one = hls[0]
+        if not options and manifests:                # the manifest lists its own qualities
+            quality, one, protocol = manifests[0]
             name = _unique(_stream_name(title or str(meta.get("title") or ""), one), files)
-            files.append(Remote(url=one, name=name, title=video_meta._clean(title), quality=quality, stream="hls",
+            files.append(Remote(url=one, name=name, title=video_meta._clean(title), quality=quality, stream=protocol,
                                 page=page_url))
             return
         if not options:
-            streams += 1 if stream else 0
             return
         quality, one = options[0]
         ext = _ext_of(one)
         name = safe_name(unquote(urlparse(one).path.rsplit("/", 1)[-1]), NAME_MAX, keep_ext=True)
+        if choices and len(options) > 1 and _GENERIC_STEM.fullmatch(Path(name).stem or ""):
+            # (v5.44.239) «video-3840x2160.mp4» of a player's qualities: the file is named after the page
+            name = safe_name(f"{meta.get('title') or ''}{ext}", NAME_MAX, keep_ext=True) or name
+        if choices:                                  # the same video named before (structured data, og:video) in
+            mine = {a for _q, a in options}          # one of its qualities: the player's qualities stand for it
+            files[:] = [f for f in files if f.url not in mine]
         if not name or any(f.name.lower() == name.lower() for f in files):
             return
         files.append(Remote(url=one, name=name, title=video_meta._clean(title), quality=quality,
@@ -408,14 +512,38 @@ def find_files(page, *, meta: dict | None = None) -> tuple[list, int, int, list]
     soup = video_meta._soup(html)
     for address, name in _ld_videos(soup):
         add(address, name)
-    for el in soup.find_all(["video", "source", "audio"]):
+    described = {f.url for f in files}               # what the page's structured data names (often its trailer)
+    for el in soup.find_all(["video", "audio"]):
         if _advert(el):
             continue
-        address = el.get("src") or el.get("data-src") or ""
-        if el.name == "source" and _ext_of(_absolute(address, page_url)) in _PICTURES:
-            hidden += 1                              # a picture in place of the file: the player puts the real one
-            continue                                 # in itself (Jut.su) — its address is hidden
-        add(address)
+        # (v5.44.239) the <source> of one player are one video in its qualities (960x540 … 3840x2160): one file,
+        # the best first, the others kept in case the site does not give it — not four files
+        own = el.get("src") or el.get("data-src") or ""
+        if own:
+            add(own, content_type=el.get("type") or "")
+        sources = []
+        for source in el.find_all("source"):
+            address = source.get("src") or source.get("data-src") or ""
+            if _advert(source) or not address:
+                continue
+            if _ext_of(_absolute(address, page_url)) in _PICTURES:
+                hidden += 1                          # a picture in place of the file: the player puts the real one
+                continue                             # in itself (Jut.su) — its address is hidden
+            sources.append(source)
+        files_of = [s for s in sources if _ext_of(_absolute(s.get("src") or s.get("data-src") or "", page_url))
+                    in VIDEO_FILES + AUDIO_FILES]
+        if len(files_of) > 1:
+            add("", choices=_source_qualities(files_of, page_url))
+            sources = [s for s in sources if s not in files_of]
+        for source in sources:
+            add(source.get("src") or source.get("data-src") or "", content_type=source.get("type") or "")
+    for el in soup.find_all("source"):               # a <source> outside any player
+        if el.find_parent(["video", "audio"]) is None and not _advert(el):
+            address = el.get("src") or el.get("data-src") or ""
+            if _ext_of(_absolute(address, page_url)) in _PICTURES:
+                hidden += 1
+                continue
+            add(address, content_type=el.get("type") or "")
     for el in soup.find_all("meta"):
         if str(el.get("property") or el.get("name") or "").lower() in ("og:video", "og:video:url", "og:video:secure_url"):
             add(el.get("content") or "")
@@ -434,10 +562,15 @@ def find_files(page, *, meta: dict | None = None) -> tuple[list, int, int, list]
     for label, mark in _NAMED_PLAYERS:               # JAM club: «Плеер Alloha», «Плеер Kodik» — frames made by script
         if mark.search(named) and not any(mark.search(host) for host in frames):
             frames.append(label)
+    if any(f.alts and f.url not in described for f in files):
+        # (v5.44.239) a player with its qualities on the page: the video the structured data names besides it is the
+        # site's preview for search engines (czech-site members' pages: another episode's trailer) — not the page's
+        files[:] = [f for f in files if f.url not in described or f.alts]
     _notes_and_groups(files, meta)
     for remote in files:
         remote.page = remote.page or page_url
-    return files, streams, hidden, frames
+        remote.direct_reason = getattr(page, "direct_reason", "")
+    return files, 0, hidden, frames                 # Direct DASH and HLS offers are included in files.
 
 
 def _notes_and_groups(files: list, meta: dict) -> None:
@@ -463,6 +596,11 @@ def _notes_and_groups(files: list, meta: dict) -> None:
 
 # ── where they go ────────────────────────────────────────────────────────────────────
 def _same_page(a, b) -> bool:
+    from core.video_extractor import canonical_url
+    left, right = canonical_url(a), canonical_url(b)
+    if left or right:
+        return left == right
+
     def key(address):
         parsed = urlparse(str(address or "").strip())
         return (parsed.hostname or "").removeprefix("www."), parsed.path.rstrip("/")
@@ -513,7 +651,10 @@ def _look_at_folder(folder: Path, files: list, had=None) -> None:
         remote.have, remote.part = "", 0
         target = target_of(folder, remote)
         part = target.with_name(target.name + ".part")
+        dash_part = target.with_name(target.name + ".dash.part")
         try:
+            if dash_part.is_file() and (remote.stream == "dash" or not part.is_file()):
+                part = dash_part
             if target.is_file():                     # a stream's size is only an estimate: its file is the stream's
                 same = remote.stream or not remote.size or target.stat().st_size == remote.size
                 remote.have = "whole" if same else "other"
@@ -540,44 +681,68 @@ def look(page, root: Path, *, say=None, stop_check=None, fetch=None) -> Found:
     stop = stop_check or (lambda: False)
     meta = video_meta.parse_page(page.html, page.url)
     files, streams, hidden, frames = find_files(page, meta=meta)
-    title = str(meta.get("title") or "").strip()
+    described = meta
     series_url = video_episodes.series_url(page.url)
     about = page
-    episodes = video_episodes.links(video_meta._soup(page.html), page.url)
-    if series_url and fetch is not None:
-        about = _read(fetch, series_url, "Страница сериала", say) or page
-        if about is not page:
-            title = str(video_meta.parse_page(about.html, about.url).get("title") or "").strip() or title
-            episodes = episodes or video_episodes.links(video_meta._soup(about.html), about.url)
+    episodes = {}
+    if fetch is not None and not stop():
+        episodes.update(video_episodes.links(video_meta._soup(page.html), page.url))
+        if series_url and not stop():
+            index = _read(fetch, series_url, "Страница сериала", say)
+            if index is not None and _same_page(index.url, series_url):
+                about = index
+                described = video_meta.parse_page(index.html, index.url)
+                episodes.update(video_episodes.links(video_meta._soup(index.html), index.url, series_index=True))
+    title = str(described.get("title") or meta.get("title") or "").strip()
     read = 0
-    if episodes and fetch is not None:
+    if episodes:
+        current = video_episodes.episode_number(page.url)
+        if current is not None:
+            episodes[current] = page.url             # the index may omit this episode or link to it under an alias
         say(f"Серий на сайте: {len(episodes)}")
         ordered: list[Remote] = []
-        for number, link in episodes:
+        seen_urls = set()
+        used_paths = set()
+        for position, (number, link) in enumerate(sorted(episodes.items()), 1):
             if stop():
                 break
-            if _same_page(link, page.url):
+            if number == current:
                 theirs = files
             else:
-                child = _read(fetch, link, f"Серия {number}", say)
+                label = f"Серия {number} ({position}/{len(episodes)})"
+                child = _read(fetch, link, label, say)
                 if child is None:
                     continue
-                read += 1
+                child_series = video_episodes.series_url(child.url)
+                if child_series and (not _same_page(child_series, series_url or page.url) or
+                                     video_episodes.episode_number(child.url) != number):
+                    say(f"{label}: ссылка открыла другую серию")
+                    continue
                 theirs, more_streams, more_hidden, more_frames = find_files(child)
                 streams, hidden = streams + more_streams, hidden + more_hidden
                 frames += [f for f in more_frames if f not in frames]
-                say(f"Серия {number}: " + ("поток видео" if any(r.stream for r in theirs) else
-                                          f"файлов {len(theirs)}" if theirs else "видео на странице нет"))
+            read += 1
+            result = f"файлов {len(theirs)}" if theirs else "видео на странице нет"
+            if any(r.stream for r in theirs):
+                result = "поток видео"
+            say(f"Серия {number}: {result} ({position}/{len(episodes)})")
             for remote in theirs:
-                if any(r.url == remote.url for r in ordered):
+                if remote.url in seen_urls:
                     continue
+                seen_urls.add(remote.url)
+                remote.site_episode = number
+                group = remote.group.casefold()
                 if remote.stream:                    # its name: the episode, without the series' title
                     stem = safe_name(video_episodes.episode_name(remote.title, title, number), NAME_MAX - 4)
                     remote.name = _unique((stem or f"Серия {number}") + ".mp4", ordered)
+                elif (group, remote.name.casefold()) in used_paths:
+                    # Separate episodes can both link to a file called video.mp4.
+                    name = safe_name(f"Серия {number} — {remote.name}", NAME_MAX, keep_ext=True)
+                    remote.name = _unique(name, [r for r in ordered if r.group.casefold() == group])
+                used_paths.add((group, remote.name.casefold()))
                 ordered.append(remote)
-        files = ordered + [f for f in files if all(f.url != r.url for r in ordered)]
+        files = ordered + [f for f in files if f.url not in seen_urls]
     folder, new = target_folder(root, title, page.url, also=series_url, ids=meta.get("ids"))
-    described = meta if about is page else video_meta.parse_page(about.html, about.url)
     found = Found(page=page, title=title, folder=folder, files=files, streams=streams, hidden=hidden, frames=frames,
                   frame_site=is_frame_site(page.url, page.html), new_folder=new, series_url=series_url, about=about,
                   episodes=read, facts=facts_of(described))
@@ -588,8 +753,17 @@ def complete(found: Found, say, stop) -> Found:
     """The sizes of the files asked, the streams read (quality, length, why one cannot be taken), what of it is in the
     folder already — for a list of files from the page or from another site (``core/video_sources``)."""
     if found.files and found.resolve is None:      # addresses asked later have nothing to ask now
-        _sizes([f for f in found.files if not f.stream], found.page.url, say, stop)
-        _plan_streams(found, say, stop)
+        from core.video_meta_import import media_session
+        origin = getattr(found.page, "media_origin", "")
+        public_only = getattr(found.page, "public_media_only", False)
+        files = [f for f in found.files if not f.stream]
+        if files:
+            with media_session(files[0].url, origin, public_only=public_only) as session:
+                _sizes(session, files, found.page.url, say, stop)
+        streams = [f for f in found.files if f.stream in ("hls", "dash")]
+        if streams:
+            with media_session(streams[0].url, origin, public_only=public_only) as session:
+                _plan_streams(session, found, streams, say, stop)
     _look_at_folder(found.folder, found.files, found.had)
     return found
 
@@ -604,37 +778,54 @@ def _read(fetch, address: str, what: str, say):
         return None
 
 
-def _plan_streams(found: Found, say, stop) -> None:
-    """What each HLS stream gives: its quality, length and size, the extension of its file (``.mp4`` for MP4
-    fragments, ``.ts`` for MPEG-TS), why it cannot be downloaded (encrypted…)."""
+def _plan_stream(session, found, remote, stop, quality=""):
     from core import video_hls
-    from core.video_meta_import import _session
-    streams = [f for f in found.files if f.stream == "hls"]
-    if not streams:
-        return
-    session = _session(next((f.url for f in streams if f.url), found.page.url))
+    referer = remote.page or found.page.url
+    if remote.stream == "dash":
+        from core import video_dash
+        plan = video_dash.plan(session, remote.url, referer, quality=quality, stop=stop)
+    elif remote.alts:
+        plan = video_hls.plan_of(session, [(remote.quality, remote.url)] + [tuple(a) for a in remote.alts], referer)
+    else:
+        plan = video_hls.plan(session, remote.url, referer, try_others=True, stop=stop)
+    previous = found.plans.get(remote.url)
+    found.plans[remote.url] = plan
+    remote.quality = plan.quality or remote.quality
+    remote.size, remote.length, remote.blocked = plan.size, plan.media.duration, plan.blocked
+    if remote.stream == "dash":
+        remote.kind = plan.track_kind
+    elif not plan.media.ended:
+        remote.length = 0
+        live_note = "Прямой эфир — запись до остановки"
+        if not plan.blocked and live_note not in remote.note:
+            remote.note = " · ".join(filter(None, (remote.note, live_note)))
+    previous_ext = previous.ext if previous else ".mp4"
+    if plan.ext != previous_ext and remote.name.lower().endswith(previous_ext):
+        remote.name = _unique(remote.name[:-len(previous_ext)] + plan.ext, [f for f in found.files if f is not remote])
+    return plan
+
+
+def _plan_streams(session, found: Found, streams: list, say, stop) -> None:
+    """Record each HLS or DASH manifest's quality, length, size, file extension and any download error."""
+    from core import video_hls
+    from core.video_embed_http import RegionAttempt, region_of
     for remote in streams:
         if stop():
             return
         if remote.blocked:                           # the site gives no stream for it (said by the source)
             continue
-        referer = remote.page or found.page.url
-        try:
-            if remote.alts:                          # qualities of addresses of their own: the next if one fails
-                plan = video_hls.plan_of(session, [(remote.quality, remote.url)] + [tuple(a) for a in remote.alts],
-                                         referer)
-            else:
-                plan = video_hls.plan(session, remote.url, referer)
-        except video_hls.StreamError as exc:
-            remote.blocked = str(exc)
-            continue
-        found.plans[remote.url] = plan
-        remote.quality = plan.quality or remote.quality
-        remote.size, remote.length, remote.blocked = plan.size, plan.media.duration, plan.blocked
-        if plan.ext != ".mp4" and remote.name.lower().endswith(".mp4"):
-            remote.name = _unique(remote.name[:-4] + plan.ext, [f for f in found.files if f is not remote])
+        with closing(RegionAttempt()) as route:
+            route.restore(remote.direct_reason, session, remote.url)
+            try:
+                route.run(lambda client: _plan_stream(client, found, remote, stop), session, remote.url, say, stop)
+                if remote.blocked:
+                    remote.blocked = route.detail(remote.blocked)
+            except video_hls.StreamError as exc:
+                remote.blocked = route.detail(exc, region_of(exc))
+            remote.direct_reason = route.original
     usable = [f for f in streams if not f.blocked]
-    say(f"Потоков (HLS): {len(streams)}" + (f", скачать можно {len(usable)}" if len(usable) != len(streams) else ""))
+    protocols = ", ".join(dict.fromkeys(f.stream.upper() for f in streams))
+    say(f"Потоков ({protocols}): {len(streams)}" + (f", скачать можно {len(usable)}" if len(usable) != len(streams) else ""))
     apart = [f for f in usable if found.plans.get(f.url) is not None and found.plans[f.url].audio is not None]
     if apart:
         say(f"Звук у {'потока' if len(apart) == 1 else 'потоков'} идёт отдельной дорожкой — программа скачает его и "
@@ -649,21 +840,22 @@ def _plan_streams(found: Found, say, stop) -> None:
             say(f"{remote.name}: {remote.blocked}")
 
 
-def _sizes(files: list, referer: str, say, stop) -> None:
-    from core.video_meta_import import _session
+def _sizes(session, files: list, referer: str, say, stop) -> None:
+    from core.video_embed_http import RegionAttempt
+    from core.video_hls import StreamError
     import requests
-    if not files:
-        return
-    session = _session(files[0].url)
     for remote in files[:SIZE_LOOKUPS]:
         if stop():
             return
         try:
-            with session.head(remote.url, timeout=(10, 20), allow_redirects=True, headers={"Referer": referer}) as answer:
-                if answer.status_code < 400 and "text/html" not in str(answer.headers.get("Content-Type") or ""):
-                    remote.size = int(answer.headers.get("Content-Length") or 0)
-        except (requests.RequestException, ValueError) as exc:
-            _LOG.debug("size of %s: %s", remote.url, exc)
+            with closing(RegionAttempt()) as route:
+                route.restore(remote.direct_reason, session, remote.url)
+                client = route.direct or session
+                with client.head(remote.url, timeout=(10, 20), allow_redirects=True, headers={"Referer": referer}) as answer:
+                    if answer.status_code < 400 and "text/html" not in str(answer.headers.get("Content-Type") or ""):
+                        remote.size = int(answer.headers.get("Content-Length") or 0)
+        except (requests.RequestException, StreamError, ValueError) as exc:
+            _LOG.debug("size of %s: %s", failure_text(remote.name), failure_text(exc))
     known = sum(1 for f in files if f.size)
     if known:
         say(f"Размеры файлов: {known} из {len(files)} (всего {_mb(sum(f.size for f in files))})")
@@ -672,6 +864,8 @@ def _sizes(files: list, referer: str, say, stop) -> None:
 # ── downloading ─────────────────────────────────────────────────────────────────────
 _METER_LOCK = threading.Lock()
 _METER: dict = {}
+_FILE_PROGRESS = ContextVar("video_file_progress", default=None)
+_ACTIVE_PROGRESS: dict = {}
 _BUSY: list = []                    # one item while ``download`` runs (work in the background waits for its end)
 _PAUSE = threading.Event()          # «Пауза» of the download going (one at a time; the owner, 02.11.2026: «паузы нет на
                                     # скачивании»): its file stops where it is, the download waits; «Продолжить» goes
@@ -702,6 +896,41 @@ def busy() -> bool:
     return bool(_BUSY)
 
 
+# (v5.44.225) What a download going now has still to write: run -> {"folder": the series folder, "stems": the episodes
+# (file names without the extension, case-folded)} — downloaded, or put together with their voice-overs (the file is
+# replaced then).  The openings of the episode the person watches are looked for while a download goes on
+# (``video_skips.now_round``), and these files are not read meanwhile.
+_WRITING: dict = {}
+_WRITING_LOCK = threading.Lock()
+
+
+def _same_folder(one, other) -> bool:
+    return os.path.normcase(os.path.abspath(str(one))) == os.path.normcase(os.path.abspath(str(other)))
+
+
+def writing(folder) -> set:
+    """The episodes a download going now has still to write into the series ``folder`` (their file names without
+    the extension, case-folded; empty — none)."""
+    with _WRITING_LOCK:
+        return {stem for run in _WRITING.values() if _same_folder(run["folder"], folder) for stem in run["stems"]}
+
+
+def _will_write(run, folder, stems) -> None:
+    if folder is None:
+        return
+    with _WRITING_LOCK:
+        _WRITING[id(run)] = {"folder": str(folder), "stems": {str(s).casefold() for s in stems}}
+
+
+def _written(run, stem=None) -> None:
+    """An episode of the run is written (``stem``), or the run is over (None)."""
+    with _WRITING_LOCK:
+        if stem is None:
+            _WRITING.pop(id(run), None)
+        elif id(run) in _WRITING:
+            _WRITING[id(run)]["stems"].discard(str(stem).casefold())
+
+
 def meter() -> dict:
     """How the download in progress goes (for the progress bar): file n of count, its name, bytes, speed."""
     with _METER_LOCK:
@@ -712,8 +941,24 @@ def _set_meter(**values) -> None:
     with _METER_LOCK:
         if values.get("clear"):
             _METER.clear()
+            _ACTIVE_PROGRESS.clear()
             return
-        _METER.update(values)
+        progress = _FILE_PROGRESS.get()
+        if progress is not None and "name" in values:
+            progress.update(values)
+            _ACTIVE_PROGRESS[progress["file"]] = progress
+            _METER.update(min(_ACTIVE_PROGRESS.values(), key=lambda item: item["index"]))
+        else:
+            _METER.update(values)
+
+
+def _finish_progress(place):
+    with _METER_LOCK:
+        _ACTIVE_PROGRESS.pop(place, None)
+        if _ACTIVE_PROGRESS:
+            _METER.update(min(_ACTIVE_PROGRESS.values(), key=lambda item: item["index"]))
+        else:
+            _METER["speed"] = 0
 
 
 def _mb(size: float) -> str:
@@ -756,6 +1001,7 @@ def _fetch(session, remote: Remote, part: Path, referer: str, stop, progress, *,
     """One request for the rest of the file into ``part``: ("done"|"stopped"|"cut", bytes there, bytes in all).
     ``browser_range`` — the whole file asked the way a browser's player asks (``Range: bytes=0-``)."""
     import requests
+    from core.video_hls import RegionRefused, StreamError, response_chunks
     have = part.stat().st_size if part.is_file() else 0
     headers = {"Referer": referer, "Accept": "*/*", "Accept-Encoding": "identity"}
     if have:
@@ -765,6 +1011,7 @@ def _fetch(session, remote: Remote, part: Path, referer: str, stop, progress, *,
     try:
         with session.get(remote.url, stream=True, timeout=TIMEOUT, headers=headers, allow_redirects=True) as answer:
             status = answer.status_code
+            chunks = response_chunks(session, answer, CHUNK, stop)
             if status == 416:                                   # asked from the end: the part may be the whole file
                 total = _total_of(answer.headers.get("Content-Range"))
                 if have and total and total == have:
@@ -774,9 +1021,12 @@ def _fetch(session, remote: Remote, part: Path, referer: str, stop, progress, *,
                 part.unlink(missing_ok=True)                    # a part that is not of this file: anew
                 return "cut", 0, 0
             if status >= 400:
+                if status in (500, 502, 503, 504) and not have:
+                    raise _Unavailable(f"сайт ответил {status}")
                 raise DownloadError(f"сайт ответил {status}" + (" — нет такого файла" if status == 404 else
                                                                  " — не отдаёт файл программе" if status in (401, 403) else ""))
-            if "text/html" in str(answer.headers.get("Content-Type") or "").lower():
+            mime = answer.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+            if mime in ("text/html", "application/xhtml+xml", "application/json") or mime.endswith("+json"):
                 raise DownloadError("вместо видео сайт прислал страницу (проверка на роботов или ошибка) — "
                                     "скачайте этот файл браузером и положите в папку")
             if status == 206:                                   # the rest asked, or the whole one as a browser asks
@@ -787,9 +1037,9 @@ def _fetch(session, remote: Remote, part: Path, referer: str, stop, progress, *,
                 total = int(answer.headers.get("Content-Length") or 0)
             free = _free(part.parent)
             if total and free >= 0 and free < (total - have) + SPARE:
-                raise DownloadError(f"на диске мало места: нужно {_mb(total - have)}, свободно {_mb(free)}")
+                raise _DiskError(f"на диске мало места: нужно {_mb(total - have)}, свободно {_mb(free)}")
             with open(part, mode) as out:
-                for chunk in answer.iter_content(CHUNK):
+                for chunk in chunks:
                     download_telemetry.record(net=len(chunk))
                     if stop():
                         return "stopped", have, total
@@ -797,28 +1047,51 @@ def _fetch(session, remote: Remote, part: Path, referer: str, stop, progress, *,
                         download_telemetry.record(disk=out.write(chunk))
                         have += len(chunk)
                         progress(have, total)
+    except RegionRefused:
+        raise
+    except StreamError as exc:
+        raise DownloadError(str(exc)) from exc
     except requests.RequestException as exc:
-        from core.redaction import sanitize_text
-        _LOG.info("download of %s cut off: %s", remote.name, sanitize_text(str(exc))[:300])
-        return "cut", part.stat().st_size if part.is_file() else 0, 0
+        _LOG.info("download of %s cut off: %s", failure_text(remote.name), failure_text(exc)[:300])
+        remaining = part.stat().st_size if part.is_file() else 0
+        if isinstance(exc, requests.Timeout) and remote.alts and not remaining:
+            raise _Unavailable("сайт не ответил вовремя") from exc
+        return "cut", remaining, 0
     if total and have < total:                          # a piece of it as asked (206) — the next one; else cut off
         return ("more" if status == 206 else "cut"), have, total
     return "done", have, total
 
 
+def _file_error(remote: Remote, reason, say, label: str, *, state: str = "failed", local: bool = False) -> str:
+    remote.failure_reason = failure_text(reason) or "Источник не сообщил причину"
+    remote.failure_local = local
+    remote.failure_region = getattr(reason, "failure_region", None)
+    say(f"{failure_text(label)}: не скачан — {remote.failure_reason}")
+    return state
+
+
 def download_file(session, remote: Remote, folder: Path, referer: str, *, say, stop, number: str = "",
-                  plan=None) -> str:
+                  plan=None, quality: str = "", pause_wait=None) -> str:
     """Download one file into its place: "done", "whole" (it was there), "other", "stopped", "failed" or "dead" (the
     site gives it empty).  An HLS stream (``remote.stream``) — its parts by ``_download_stream`` (``plan`` — what
     ``look`` read of it)."""
+    from core.video_hls import RegionRefused
+    remote.failure_reason = ""
+    remote.failure_local = False
+    remote.failure_region = None
     target = target_of(folder, remote)
     part = target.with_name(target.name + ".part")
     label = f"{number}{remote.name}"
     referer = remote.page or referer       # the page it was found on (an episode's, another site's player's)
     if plan is not None and callable(getattr(plan, "fetch", None)) and not target.is_file():
         return plan.fetch(session, remote, target, say=say, stop=stop, label=label, referer=remote.page or referer)
+    if remote.stream == "dash" and not target.is_file():
+        from core import video_dash
+        return video_dash.download(session, remote, target, referer, known=plan, quality=quality, say=say, stop=stop,
+                                   label=label)
     if remote.stream == "hls" and not target.is_file():
-        return _download_stream(session, remote, target, remote.page or referer, plan, say=say, stop=stop, label=label)
+        return _download_stream(session, remote, target, remote.page or referer, plan, say=say, stop=stop, label=label,
+                                pause_wait=pause_wait)
     if target.is_file():
         size = target.stat().st_size
         if remote.size and size != remote.size and not remote.stream:
@@ -840,6 +1113,22 @@ def download_file(session, remote: Remote, folder: Path, referer: str, *, say, s
             _set_meter(name=remote.name, done=have, total=total or remote.size, speed=int(max(0.0, speed)))
 
     tries = attempts = empty = 0
+
+    def switch_quality(reason) -> bool:
+        nonlocal empty, tries
+        if not remote.alts or stop():
+            return False
+        quality, address = remote.alts[0]
+        # The native CVH resolver uses this note to identify resumed bytes after a restart.
+        note = target.with_name(target.name + ".part.cvh")
+        if note.is_file():
+            note.write_text(quality, encoding="utf-8")
+        remote.alts.pop(0)
+        say(f"{label}: {reason}" + (f" в {remote.quality}" if remote.quality else "")
+            + f" — беру {quality or 'другую ссылку плеера'}")
+        remote.url, remote.quality, empty, tries = address, quality, 0, 0
+        return True
+
     while True:
         attempts += 1
         before = part.stat().st_size if part.is_file() else 0
@@ -849,31 +1138,31 @@ def download_file(session, remote: Remote, folder: Path, referer: str, *, say, s
                 raise _Empty("сайт прислал пустой файл")
             if state == "cut" and have <= 0 and before <= 0:
                 raise _Empty("сайт закрывает связь, не прислав ни байта")
-        except _Empty as exc:
-            part.unlink(missing_ok=True)
-            empty += 1
-            if empty < EMPTY_TRIES:
-                say(f"{label}: {exc} — прошу ещё раз, как просит плеер браузера")
-                if stop():
-                    return "stopped"
-                continue
-            if remote.alts:                           # the player's other quality of this file
-                quality, address = remote.alts.pop(0)
-                say(f"{label}: {exc}" + (f" в {remote.quality}" if remote.quality else "")
-                    + f" — беру {quality or 'другую ссылку плеера'}")
-                remote.url, remote.quality, empty, tries = address, quality, 0, 0
-                continue
-            say(f"{label}: не скачан — {exc}. Похоже, у сайта этот файл не работает: его плеер на странице тоже не "
-                "покажет это видео; можно поискать его на другом сайте")
-            return "dead"
-        except DownloadError as exc:
-            say(f"{label}: не скачан — {exc}")
+        except (_Empty, _Unavailable) as exc:
+            no_content = isinstance(exc, _Empty)
+            if no_content:
+                part.unlink(missing_ok=True)
+                empty += 1
+                if empty < EMPTY_TRIES:
+                    say(f"{label}: {exc} — прошу ещё раз, как просит плеер браузера")
+                    if stop():
+                        return "stopped"
+                    continue
+            try:
+                if switch_quality(exc):
+                    continue
+            except OSError as disk:
+                return _file_error(remote, f"не записалась пометка качества — {failure_text(disk)}",
+                                   say, label, local=True)
+            if no_content:
+                return _file_error(remote, f"{exc}. Похоже, у сайта этот файл не работает", say, label, state="dead")
+            return _file_error(remote, exc, say, label)
+        except (DownloadError, RegionRefused) as exc:
             if part.is_file() and part.stat().st_size == 0:
                 part.unlink(missing_ok=True)
-            return "failed"
+            return _file_error(remote, exc, say, label, local=isinstance(exc, _DiskError))
         except OSError as exc:                        # the disk: full, gone, not writable
-            say(f"{label}: не записался в папку — {exc}")
-            return "failed"
+            return _file_error(remote, f"не записался в папку — {failure_text(exc)}", say, label, local=True)
         if state == "stopped":
             say(f"{label}: " + _halt_words(_mb(have) + (f" из {_mb(total)}" if total else "")))
             return "stopped"
@@ -885,9 +1174,8 @@ def download_file(session, remote: Remote, folder: Path, referer: str, *, say, s
             continue                                  # the site gives the file in pieces: the next one at once
         tries += 1
         if tries >= TRIES or attempts >= ATTEMPTS:
-            say(f"{label}: связь обрывается — скачано {_mb(have)}" + (f" из {_mb(total)}" if total else "")
-                + "; нажмите «Скачать» ещё раз, файл докачается")
-            return "failed"
+            reason = f"связь обрывается — скачано {_mb(have)}" + (f" из {_mb(total)}" if total else "")
+            return _file_error(remote, reason + "; нажмите «Скачать» ещё раз, файл докачается", say, label)
         say(f"{label}: оборвалось на {_mb(have)} — продолжаю")
         if stop():
             return "stopped"
@@ -895,37 +1183,30 @@ def download_file(session, remote: Remote, folder: Path, referer: str, *, say, s
     try:
         _rename(part, target)
     except (DownloadError, OSError) as exc:
-        say(f"{label}: скачан, но не переименован — {exc}")
-        return "failed"
+        return _file_error(remote, f"не удалось переименовать скачанный файл — {failure_text(exc)}", say, label, local=True)
     seconds = max(0.001, time.monotonic() - started)
     say(f"{label}: готово — {_mb(have)} за {int(seconds // 60)}:{int(seconds % 60):02d}")
     return "done"
 
 
-def _download_stream(session, remote: Remote, target: Path, referer: str, plan, *, say, stop, label: str) -> str:
+def _download_stream(session, remote: Remote, target: Path, referer: str, plan, *, say, stop, label: str,
+                     pause_wait=None, require_audio=False) -> str:
     """An HLS stream into ``target``: its parts appended to ``<name>.part`` from where they stopped, the next quality
     when the site does not give one, its sound when it comes apart (``_join_sound``), its subtitles next to it
     (``<name>.<language>.vtt``)."""
     from core import video_hls
     part = target.with_name(target.name + ".part")
     if remote.blocked:
-        say(f"{label}: не скачан — {remote.blocked}")
-        return "failed"
+        return _file_error(remote, remote.blocked, say, label)
     try:
-        plan = plan or video_hls.plan(session, remote.url, referer)
+        plan = plan or video_hls.plan(session, remote.url, referer, try_others=True, stop=stop)
     except video_hls.StreamError as exc:
-        say(f"{label}: не скачан — {exc}")
-        return "failed"
+        return _file_error(remote, exc, say, label)
     target.parent.mkdir(parents=True, exist_ok=True)
     started, last = time.monotonic(), 0.0
     while True:
         if plan.blocked:
-            say(f"{label}: не скачан — {plan.blocked}")
-            return "failed"
-        parts = len(plan.media.segments)
-        say(f"{label}: поток" + (f" {plan.quality}" if plan.quality else "") + f", частей {parts}"
-            + (f", {_clock(plan.media.duration)}" if plan.media.duration else ""))
-
+            return _file_error(remote, plan.blocked, say, label)
         def progress(done: int, total: int, size: int) -> None:
             nonlocal last
             now = time.monotonic()
@@ -934,6 +1215,19 @@ def _download_stream(session, remote: Remote, target: Path, referer: str, plan, 
                 _set_meter(name=remote.name, done=size, total=int(size * total / max(1, done)),
                            speed=int(size / max(0.001, now - started)))
         try:
+            if not plan.media.ended:
+                from core import video_live
+                say(f"{label}: записываю прямой эфир. «Остановить» сохранит полученные части")
+                state = video_live.record(session, plan, target, referer, stop=stop, pause_wait=pause_wait,
+                                          progress=progress, say=say)
+                if state == "done":
+                    say(f"{label}: запись эфира сохранена — {_mb(target.stat().st_size)}")
+                else:
+                    say(f"{label}: запись остановлена до получения первой полной части")
+                return state
+            parts = len(plan.media.segments)
+            say(f"{label}: поток" + (f" {plan.quality}" if plan.quality else "") + f", частей {parts}"
+                + (f", {_clock(plan.media.duration)}" if plan.media.duration else ""))
             state = video_hls.download(session, plan, part, referer, stop=stop, progress=progress)
             break
         except video_hls.StreamError as exc:
@@ -941,31 +1235,50 @@ def _download_stream(session, remote: Remote, target: Path, referer: str, plan, 
             try:
                 following = video_hls.next_quality(session, plan, referer)
             except video_hls.StreamError as more:
-                _LOG.info("next quality of %s not read: %s", remote.name, more)
+                if isinstance(exc, video_hls.RegionRefused) or isinstance(more, video_hls.RegionRefused):
+                    return _file_error(remote, more, say, label)
+                _LOG.info("next quality of %s not read: %s", failure_text(remote.name), failure_text(more))
             if following is None:
-                say(f"{label}: не скачан — {exc}")
-                return "failed"
-            say(f"{label}: {exc} в {plan.quality or 'этом качестве'} — беру {following.quality or 'другое качество'}")
-            video_hls.forget(part)
-            part.unlink(missing_ok=True)
+                return _file_error(remote, exc, say, label)
+            say(f"{label}: {failure_text(exc)} в {plan.quality or 'этом качестве'} — беру {following.quality or 'другое качество'}")
+            if plan.media.ended:
+                video_hls.forget(part)
+                part.unlink(missing_ok=True)
+            if following.ext != plan.ext and target.suffix.lower() == plan.ext:
+                target = target.with_suffix(following.ext)
+                remote.name = target.name
+                part = target.with_name(target.name + ".part")
+                if target.is_file():
+                    say(f"{target.name}: уже есть")
+                    return "whole"
+            remote.quality, remote.size = following.quality, following.size
             plan = following
-        except OSError as exc:                       # the disk: full, gone, not writable
-            say(f"{label}: не записался в папку — {exc}")
-            return "failed"
+        except (DownloadError, OSError) as exc:      # the disk: full, gone, not writable
+            return _file_error(remote, f"не записался в папку — {failure_text(exc)}", say, label, local=True)
     if state == "stopped":
         have = part.stat().st_size if part.is_file() else 0
         say(f"{label}: " + _halt_words(_mb(have)))
         return "stopped"
     final = part
     if plan.audio is not None:
-        final, state = _join_sound(session, plan, part, referer, say=say, stop=stop, label=label, name=remote.name)
+        final, state = _join_sound(session, plan, part, referer, say=say, stop=stop, label=label, remote=remote)
         if final is None:
             return state
+    if require_audio:
+        from core.video_extractor_tracks import verify_av
+        try:
+            if not verify_av(final, stop=stop, format=target.suffix):
+                return "stopped"
+        except DownloadError as exc:
+            for staged in (final, part, part.with_name(part.name + ".audio")):
+                video_hls.forget(staged)
+                staged.unlink(missing_ok=True)
+            return _file_error(remote, exc, say, label)
     try:
         _rename(final, target)
     except (DownloadError, OSError) as exc:
-        say(f"{label}: скачан, но не переименован — {exc}")
-        return "failed"
+        return _file_error(remote, f"не удалось переименовать скачанный файл — {failure_text(exc)}", say, label,
+                           local=True)
     video_hls.forget(part)
     if final is not part:                            # the picture and the sound are in the file now
         for kept in (part, part.with_name(part.name + ".audio")):
@@ -984,11 +1297,11 @@ def _download_stream(session, remote: Remote, target: Path, referer: str, plan, 
     return "done"
 
 
-def _join_sound(session, plan, part: Path, referer: str, *, say, stop, label: str, name: str):
+def _join_sound(session, plan, part: Path, referer: str, *, say, stop, label: str, remote: Remote):
     """The sound of a stream that comes apart: downloaded next to its picture (``<part>.audio``, from where it stopped)
     and joined with it into ``<part>.joined`` (``core/fmp4_mux``).  (that file, "done") — or (None, "stopped" |
     "failed"), said in words."""
-    from core import fmp4_mux, video_hls
+    from core import fmp4_mux, video_hls, video_hls_mux
     sound = part.with_name(part.name + ".audio")
     joined = part.with_name(part.name + ".joined")
     say(f"{label}: звук идёт отдельной дорожкой" + (f" ({plan.audio_name})" if plan.audio_name else "")
@@ -1000,29 +1313,29 @@ def _join_sound(session, plan, part: Path, referer: str, *, say, stop, label: st
         now = time.monotonic()
         if now - last >= METER_EVERY or done == total:
             last = now
-            _set_meter(name=f"{name} — звук", done=size, total=int(size * total / max(1, done)),
+            _set_meter(name=f"{remote.name} — звук", done=size, total=int(size * total / max(1, done)),
                        speed=int(size / max(0.001, now - started)))
     try:
         state = video_hls.download(session, plan.audio, sound, referer, stop=stop, progress=progress)
+    except video_hls.RegionRefused as exc:
+        return None, _file_error(remote, exc, say, label)
     except video_hls.StreamError as exc:
-        say(f"{label}: не скачан — звук: {exc}")
-        return None, "failed"
+        return None, _file_error(remote, f"звук: {exc}", say, label)
     except OSError as exc:
-        say(f"{label}: звук не записался в папку — {exc}")
-        return None, "failed"
+        return None, _file_error(remote, f"звук не записался в папку — {failure_text(exc)}", say, label, local=True)
     if state == "stopped":
         say(f"{label}: видео скачано, звук остановлен — продолжится со следующего «Скачать»")
         return None, "stopped"
     try:
-        state = fmp4_mux.mux(part, sound, joined, stop=stop)
+        state = video_hls_mux.mux(plan, part, sound, joined, stop=stop)
     except fmp4_mux.MuxError as exc:
         joined.unlink(missing_ok=True)
-        say(f"{label}: видео и звук скачаны, но в один файл не собрались — {exc}")
-        return None, "failed"
+        return None, _file_error(remote, f"видео и звук скачаны, но в один файл не собрались — {exc}", say, label,
+                                 local=True)
     except OSError as exc:
         joined.unlink(missing_ok=True)
-        say(f"{label}: видео и звук не собрались в один файл — {exc}")
-        return None, "failed"
+        return None, _file_error(remote, f"видео и звук не собрались в один файл — {failure_text(exc)}", say, label,
+                                 local=True)
     if state != "done":
         joined.unlink(missing_ok=True)
         say(f"{label}: остановлено, когда собирались видео и звук — соберутся со следующего «Скачать»")
@@ -1041,17 +1354,45 @@ def _describe(found: Found, say, stop) -> None:
     own page when the page was an episode's (its address is the series' then)."""
     from core import video_meta_import as I
     folder = found.folder
+    info = video_library._read_info(folder / video_library.INFO_NAME)
+    poster = I.preferred_poster(video_library.series_poster_names(folder), info)
     series = video_library.Series(id="", title=found.title or folder.name, path=str(folder),
-                                  poster=video_library._find_poster(video_library.series_poster_names(folder)),
-                                  folder_title=folder.name)
+                                  poster=poster, folder_title=folder.name)
     try:
-        I.import_into(series, found.about or found.page, progress=say, stop_check=stop, chosen_poster=found.poster)
+        I.import_into(series, found.about or found.page, progress=say, stop_check=stop, chosen_poster=found.poster,
+                      fetch_poster=not found.yummy_cover)
     except I.MetaImportError as exc:
         say(f"Описание не записано: {exc}")
 
 
+def _describe_sets(found: Found, files: list, say, stop) -> None:
+    """(v5.44.239) The videos of a list: each set's folder described by the page of one of its videos, under the
+    set's name — before its files, so its tile shows at once."""
+    from core import video_meta_import as I
+    for group in dict.fromkeys(remote.group for remote in files):
+        if stop():
+            return
+        whole, page = found.set_pages.get(group) or ("", None)
+        if page is None:
+            continue
+        folder = found.folder / group
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            say(f"Папка «{group}» не создаётся: {failure_text(exc)}")
+            continue
+        info = video_library._read_info(folder / video_library.INFO_NAME)
+        poster = I.preferred_poster(video_library.series_poster_names(folder), info)
+        series = video_library.Series(id="", title=whole or group, path=str(folder), poster=poster, folder_title=group)
+        say(f"Папка: {folder}")
+        try:
+            I.import_into(series, page, progress=say, stop_check=stop, title=whole or group)
+        except I.MetaImportError as exc:
+            say(f"Описание «{group}» не записано: {exc}")
+
+
 def download(found: Found, chosen: list, root: Path, *, say, stop_check, quality: str = "", merge: bool = False,
-             start_paused: bool = False, repicture: bool = False, planned=None) -> dict:
+             start_paused: bool = False, repicture: bool = False, planned=None, settings: dict | None = None) -> dict:
     """Download the chosen files of a page into the series folder: {"done", "whole", "failed", "folder", "series"}.
     ``quality`` — «Качество» of the page for addresses asked right before a file (``Found.resolve``); ``merge`` — then
     ``Found.after`` (the voice-overs of each episode into one file); ``start_paused`` — begun on «Пауза» (one paused
@@ -1060,26 +1401,130 @@ def download(found: Found, chosen: list, root: Path, *, say, stop_check, quality
     the picture alone); ``repicture`` — the episodes already in the folder get it too (their picture taken anew;
     nothing need be chosen then); ``planned`` — called with the places of every file the download takes, the lent
     pictures among them (the page of the series shows them on its tiles)."""
-    from core.video_meta_import import _session
+    from core.video_meta_import import media_session
     places = [n for n in dict.fromkeys(chosen) if isinstance(n, int) and 0 <= n < len(found.files)]
     files = [found.files[n] for n in places]
     repicture = bool(repicture and merge and found.after is not None and found.resolve is not None
                      and hasattr(found.resolve, "roles"))
     if not files and not repicture:
         return {"failed": "Не выбрано ни одного файла"}
+    if stop_check():
+        return {"stopped": True, "states": {str(n): "stopped" for n in places}}
+    if settings is not None:
+        from core import video_card_import
+        video_card_import.prepare(found, settings)
+    origin = getattr(found.page, "media_origin", "")
+    address = (getattr(found.resolve, "origin", "") or origin or (files[0].url if files else found.page.url)
+               or "https://site.yummyani.me/")
+    def new_session():
+        return media_session(address, origin if found.resolve is None else "",
+                             public_only=getattr(found.page, "public_media_only", False))
+
+    with new_session() as session:
+        return _download_selected(session, found, places, files, root, say, stop_check, quality, merge,
+                                  start_paused, repicture, planned, settings, new_session)
+
+
+def _download_direct(session, found, remote, plan, *, quality, say, stop, number, **options):
+    """Keep discovery and transfer on the selected route and discard a different route's staging before writing."""
+    from core import video_mirror_parts
+    from core.video_embed_http import RegionAttempt, region_of
+    from core.video_hls import StreamError
+
+    with closing(RegionAttempt()) as route:
+        route.restore(remote.direct_reason, session, remote.url)
+        if remote.stream == "dash":
+            options["quality"] = quality
+        while True:
+            target = target_of(found.folder, remote)
+            marker = target.with_name(target.name + ".part.mirror")
+            if not target.is_file() and (route.direct or marker.is_file()):
+                owner = "regional-direct" if route.direct else "configured"
+                video_mirror_parts.prepare(target, owner, remote.url, remote.url, remote.stream)
+            state = download_file(route.direct or session, remote, found.folder, found.page.url,
+                                  say=say, stop=stop, number=number, plan=plan, **options)
+            if state == "done" and marker.is_file():
+                video_mirror_parts.complete(target, (target.suffix,))
+            if state == "done":
+                route.opened(remote.url)             # (v5.44.218) its VLESS server — the site's for its next files
+            if state not in ("failed", "dead") or remote.failure_local:
+                return state
+            if stop():
+                return "stopped"
+            if not route.retry(remote.failure_region, session, remote.url, say, stop):
+                remote.failure_reason = route.detail(remote.failure_reason, remote.failure_region)
+                return state
+            remote.direct_reason = route.original
+            if remote.stream:
+                # The direct response may use another CDN, a new signed playlist or a different audio rendition.
+                try:
+                    plan = _plan_stream(route.direct, found, remote, stop, quality)
+                except StreamError as exc:
+                    found.plans.pop(remote.url, None)
+                    if stop():
+                        return "stopped"
+                    return _file_error(remote, route.detail(exc, region_of(exc)), say, number + remote.name)
+                if target != target_of(found.folder, remote) and video_mirror_parts.partial(target):
+                    video_mirror_parts.discard(target)
+
+
+def _download_selected(session, found, places, files, root, say, stop_check, quality, merge, start_paused, repicture,
+                       planned, settings, new_session):
+    chosen_count = len(places)
+    single = settings is not None and found.single
     states = {n: "queued" for n in places}         # each file's state for its tile: queued, active, then its end
     try:
         found.folder.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        return {"failed": f"Папка сериала не создаётся: {exc}"}
-    say(f"Папка: {found.folder}")
-    _describe(found, say, stop_check)
+        return {"failed": f"Папка для видео не создаётся: {failure_text(exc)}"}
+    if found.yummy_cover and found.cover_source and not found.poster:
+        from core import title_covers, video_download_covers
+        official = video_download_covers.cached_anime_picture(found.cover_source)
+        if official:
+            found.poster = (official[0], title_covers.picture_ext(official[0]), "YummyAnime")
+    if single:
+        say("Видео будет добавлено в «Видео → Длинные видео»")
+    elif found.listing:
+        _describe_sets(found, files, say, stop_check)
+    else:
+        say(f"Папка: {found.folder}")
+        _describe(found, say, stop_check)
     video_library.LIBRARY.invalidate()
-    session = _session(files[0].url if files else (found.page.url or "https://site.yummyani.me/"))
-    counts = {"done": 0, "whole": 0, "other": 0, "failed": 0, "dead": 0, "stopped": 0, "merged": 0}
-    roles = {}                                     # into one file: voice-overs wanted for their sound only — lower
+    roles = _merge_roles(session, found, places, files, states, quality=quality, merge=merge, repicture=repicture,
+                         say=say, stop_check=stop_check)
+    if planned is not None and len(places) != chosen_count:
+        planned(list(places))
+    if not files:                                  # nothing chosen, and no picture of the folder to take anew
+        say("Картинку серий в папке заменить нечем: лучше, чем есть, у тайтла нет")
+        return {"done": 0, "whole": 0, "failed_files": 0, "folder": str(found.folder),
+                "series": video_library._id_for(root, found.folder), "stopped": False, "states": {}}
+    merger = found.after if merge and found.after is not None and callable(getattr(found.after, "waiting", None)) else None
+    if merger is not None:
+        from core import video_merge
+        if not video_merge.available():
+            merger = None
+    left = []
+    if merger is not None:
+        # The picture comes first in each episode so another voice-over can replace a failed picture.
+        order = {stem: n for n, stem in enumerate(dict.fromkeys(merger.stem(remote) for remote in files))}
+        pairs = sorted(zip(places, files), key=lambda pair: (order[merger.stem(pair[1])],
+                                                            roles.get(id(pair[1])) == "sound"))
+        places, files = [place for place, _remote in pairs], [remote for _place, remote in pairs]
+        pending = {merger.stem(remote) for remote in files if merger.takes(remote)}
+        left = sorted(merger.waiting() - pending, key=video_library.natural_key)
+    return _SelectedRun(session, found, places, files, root, say=say, stop_check=stop_check, quality=quality,
+                        merge=merge, start_paused=start_paused, settings=settings, new_session=new_session,
+                        single=single, states=states, roles=roles, merger=merger, left=left).go()
+
+
+def _merge_roles(session, found, places: list, files: list, states: dict, *, quality, merge, repicture, say,
+                 stop_check) -> dict:
+    """Into one file: which voice-overs give the episode's picture and which are wanted for their sound only (lower
+    quality) — {id(remote): "picture" | "sound"}; a picture another release lends joins ``places``/``files`` (changed
+    in place).  Without PyAV nothing is put together: every file as chosen ({})."""
+    roles = {}
     if merge and found.after is not None and found.resolve is not None and hasattr(found.resolve, "roles"):
-        from core import video_merge               # (without PyAV nothing is put together: every file as chosen)
+        from core import video_merge
         if video_merge.available():
             again = None                           # (v5.44.150) the episodes of the folder whose picture may be
             if repicture:                          # taken anew: the ones put together and the ones waiting for it
@@ -1103,106 +1548,115 @@ def download(found: Found, chosen: list, root: Path, *, say, stop_check, quality
             say(f"Озвучки собираются в один файл: картинку серии даёт одна озвучка, остальные ({sound}) качаются "
                 "ради звука — у CVH только звук (без картинки), у Kodik в 360p: звук тот же, скачивать в разы меньше. "
                 "По сериям: сначала картинка серии, потом звук. Пока серия собирается, качается следующая.")
-    if planned is not None and len(places) != len([n for n in dict.fromkeys(chosen) if isinstance(n, int)
-                                                    and 0 <= n < len(found.files)]):
-        planned(list(places))
-    if not files:                                  # nothing chosen, and no picture of the folder to take anew
-        say("Картинку серий в папке заменить нечем: лучше, чем есть, у тайтла нет")
-        return {"done": 0, "whole": 0, "failed_files": 0, "folder": str(found.folder),
-                "series": video_library._id_for(root, found.folder), "stopped": False, "states": {}}
-    merger = found.after if merge and found.after is not None and callable(getattr(found.after, "waiting", None)) else None
-    if merger is not None:
-        from core import video_merge
-        if not video_merge.available():
-            merger = None
-    pending: dict = {}                             # an episode -> its files of this download not ended yet
-    left = []
-    if merger is not None:
-        # The picture comes first in each episode so another voice-over can replace a failed picture.
-        order = {stem: n for n, stem in enumerate(dict.fromkeys(merger.stem(remote) for remote in files))}
-        pairs = sorted(zip(places, files), key=lambda pair: (order[merger.stem(pair[1])],
-                                                            roles.get(id(pair[1])) == "sound"))
-        places, files = [place for place, _remote in pairs], [remote for _place, remote in pairs]
-        for remote in files:
-            if merger.takes(remote):
-                stem = merger.stem(remote)
-                pending[stem] = pending.get(stem, 0) + 1
-        left = sorted(merger.waiting() - set(pending), key=video_library.natural_key)
-    worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-merge") if merger is not None else None
-    merges = deque()
-    empty_folders: set[Path] = set()
-    leaving = threading.Event()
-    _set_meter(clear=True)
-    _BUSY.append(1)
-    if start_paused:                               # paused when the program closed: paused again
-        _PAUSE.set()
-        say("ПАУЗА с прошлого запуска — «Продолжить», чтобы качать дальше")
-    else:
-        _PAUSE.clear()                             # a download begins going (a pause of one before is not its)
+    return roles
 
-    def halt() -> bool:                            # what stops a file half-way: «Остановить» or «Пауза»
-        return stop_check() or _PAUSE.is_set()
 
-    def stop_merge() -> bool:
-        return leaving.is_set() or stop_check()
+class _SelectedRun:
+    """The files chosen of a title, downloaded (:func:`_download_selected`): one at a time or two episodes at once,
+    each episode put together (``merger``) in a worker of its own while the next one comes; «Пауза» and «Остановить»
+    between and inside files; the tiles' states and the meter; the result for the page."""
 
-    def process_episode(stem: str) -> int:
+    def __init__(self, session, found, places, files, root, *, say, stop_check, quality, merge, start_paused,
+                 settings, new_session, single, states, roles, merger, left):
+        self.session, self.found, self.places, self.files, self.root = session, found, places, files, root
+        self.say, self.stop_check, self.quality, self.merge = say, stop_check, quality, merge
+        self.settings, self.new_session, self.single = settings, new_session, single
+        self.states, self.roles, self.merger, self.left = states, roles, merger, left
+        self.card_id = 0
+        self.counts = {"done": 0, "whole": 0, "other": 0, "failed": 0, "dead": 0, "stopped": 0, "merged": 0}
+        self.failures: list = []
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-merge") if merger is not None else None
+        self.merges = deque()
+        self.empty_folders: set[Path] = set()
+        self.leaving = threading.Event()
+        _set_meter(clear=True)
+        _BUSY.append(1)
+        if start_paused:                           # paused when the program closed: paused again
+            _PAUSE.set()
+            say("ПАУЗА с прошлого запуска — «Продолжить», чтобы качать дальше")
+        else:
+            _PAUSE.clear()                         # a download begins going (a pause of one before is not its)
+        self.state_lock = threading.Lock()
+        self.transfer_clients = ExitStack()
+        self.thread_client = threading.local()
+
+    # ── stops, pauses, the tiles ──────────────────────────────────────────────
+    def mark(self, place, state, **values):
+        with self.state_lock:
+            self.states[place] = state
+            _set_meter(states=dict(self.states), **values)
+
+    def halt(self) -> bool:                        # what stops a file half-way: «Остановить» or «Пауза»
+        return self.leaving.is_set() or self.stop_check() or _PAUSE.is_set()
+
+    def stop_merge(self) -> bool:
+        return self.leaving.is_set() or self.stop_check()
+
+    def wait_paused(self, place) -> bool:
+        """While «Пауза»: the file's tile «пауза», the meter says it; True — «Продолжить», False — «Остановить»."""
+        self.mark(place, "paused", paused=True, speed=0)
+        while _PAUSE.is_set() and not self.stop_merge():
+            time.sleep(0.25)
+        _set_meter(paused=False)
+        return not self.stop_merge()
+
+    def resume_live(self, place) -> bool:
+        if _PAUSE.is_set() and not self.stop_merge():
+            self.wait_paused(place)
+        if self.stop_merge():
+            return False
+        self.mark(place, "active", paused=False)
+        return True
+
+    # ── putting episodes together ─────────────────────────────────────────────
+    def process_episode(self, stem: str) -> int:
         # Pausing lets an active merge finish. A queued episode waits for resume.
-        while _PAUSE.is_set() and not stop_merge():
-            leaving.wait(0.25)
-        if stop_merge():
+        while _PAUSE.is_set() and not self.stop_merge():
+            self.leaving.wait(0.25)
+        if self.stop_merge():
             return 0
         _set_meter(processing=stem)
         try:
-            return int((merger(say=say, stop=stop_merge, stems={stem},
-                               empty_folders=empty_folders) or {}).get("episodes") or 0)
+            return int((self.merger(say=self.say, stop=self.stop_merge, stems={stem},
+                                    empty_folders=self.empty_folders) or {}).get("episodes") or 0)
         finally:
             _set_meter(processing="")
+            _written(self, stem)
 
-    def collect_episode() -> None:
-        counts["merged"] += merges.popleft().result()
+    def collect_episode(self) -> None:
+        self.counts["merged"] += self.merges.popleft().result()
 
-    def submit_episode(stem: str) -> None:
+    def submit_episode(self, stem: str) -> None:
         # One episode can wait behind the worker. Downloading more would grow the unmerged files on disk.
-        while merges and (merges[0].done() or len(merges) >= 2):
-            collect_episode()
-        if not stop_merge():
-            merges.append(worker.submit(copy_context().run, process_episode, stem))
+        while self.merges and (self.merges[0].done() or len(self.merges) >= 2):
+            self.collect_episode()
+        if not self.stop_merge():
+            self.merges.append(self.worker.submit(copy_context().run, self.process_episode, stem))
 
-    def wait_paused(place) -> bool:
-        """While «Пауза»: the file's tile «пауза», the meter says it; True — «Продолжить», False — «Остановить»."""
-        states[place] = "paused"
-        _set_meter(states=dict(states), paused=True, speed=0)
-        while _PAUSE.is_set() and not stop_check():
-            time.sleep(0.25)
-        _set_meter(paused=False)
-        return not stop_check()
+    def ready(self, items):
+        if self.merger:
+            for stem in dict.fromkeys(self.merger.stem(remote) for _, _, remote in items if self.merger.takes(remote)):
+                self.submit_episode(stem)
 
-    def one(n: int, place: int, remote) -> str:
+    # ── one file ─────────────────────────────────────────────────────────────
+    def one(self, session, n: int, place: int, remote) -> str:
         """One file: its address asked (``Found.resolve``), then its bytes — its end ("done", "stopped" …)."""
-        states[place] = "active"
-        _set_meter(index=n, count=len(files), name=remote.name, file=place, states=dict(states), done=remote.part,
+        found, say, files, roles = self.found, self.say, self.files, self.roles
+        self.mark(place, "active")
+        remote.failure_reason = ""
+        remote.failure_local = False
+        remote.failure_region = None
+        _set_meter(index=n, count=len(files), name=remote.name, file=place, done=remote.part,
                    total=remote.size, speed=0)
         number = f"{n}/{len(files)} " if len(files) > 1 else ""
-        plan = found.plans.get(remote.url)
+        label = number + _failure_label(remote.title or remote.name, remote.group)
         state = ""
         if found.had is not None and not target_of(found.folder, remote).is_file() and found.had(remote) \
                 and roles.get(id(remote)) != "picture":   # its sound is in the file, its picture is wanted
             say(f"{number}{remote.title or remote.name}" + (f" ({remote.group})" if remote.group else "")
                 + ": уже есть в общем файле серии")
             state = "whole"
-        if not state and found.resolve is not None and not target_of(found.folder, remote).is_file():
-            try:
-                plan = found.resolve(remote, session=session, quality=quality, say=say, stop=halt,
-                                     role=roles.get(id(remote), "")) or plan
-            except DownloadError as exc:
-                state = "stopped" if halt() else "failed"
-                say(f"{number}{remote.title or remote.name}" + (f" ({remote.group})" if remote.group else "")
-                    + ((": пауза" if _PAUSE.is_set() else ": остановлено") if state == "stopped"
-                       else f": не скачан — {exc}"))
-        if not state:
-            state = download_file(session, remote, found.folder, found.page.url, say=say, stop=halt,
-                                  number=number, plan=plan)
+        state = self._tries(session, place, remote, number, label, state)
         if found.resolve is not None and hasattr(found.resolve, "finished"):
             found.resolve.finished(remote, state)
         if roles.get(id(remote)) == "picture" and state in ("failed", "dead") and hasattr(found.resolve, "instead"):
@@ -1211,81 +1665,234 @@ def download(found: Found, chosen: list, root: Path, *, say, stop_check, quality
                 say(f"{remote.title or remote.name}: картинку серии даст {other.group or other.name} — "
                     "она скачается в выбранном качестве")
         return state
-    try:
-        if left:
-            say(f"Возобновляю сборку серий, оставшихся с прошлого раза: {len(left)}")
-            submit_episode(left[0])
-        for n, (place, remote) in enumerate(zip(places, files), 1):
-            if _PAUSE.is_set() and not stop_check():   # «Пауза» between two files
-                wait_paused(place)
-            if stop_check():
-                counts["stopped"] += 1
-                break
-            state = one(n, place, remote)
-            while state == "stopped" and _PAUSE.is_set() and not stop_check():
-                if not wait_paused(place):             # «Остановить» while paused
+
+    def _tries(self, session, place, remote, number: str, label: str, state: str) -> str:
+        """A file's bytes from its source, then from the next ones the resolver has while one fails (the same
+        dub)."""
+        from core.video_hls import StreamError
+        found, say, quality, halt = self.found, self.say, self.quality, self.halt
+        plan = found.plans.get(remote.url)
+        resolver = found.resolve
+        options = dict(session=session, quality=quality, say=say, stop=halt, role=self.roles.get(id(remote), ""))
+        try:
+            needs_resolution = resolver is not None and not state and not target_of(found.folder, remote).is_file()
+            if needs_resolution:
+                plan = resolver(remote, **options) or found.plans.get(remote.url)
+            while not state:
+                media_session = session
+                if needs_resolution and not target_of(found.folder, remote).is_file():
+                    if hasattr(resolver, "prepare_transfer"):
+                        resolver.prepare_transfer(remote, plan=plan)
+                    if hasattr(resolver, "media_session"):
+                        media_session = resolver.media_session(remote, session)
+                transfer_options = {}
+                if remote.stream == "hls":
+                    transfer_options["pause_wait"] = lambda: self.resume_live(place)
+                elif remote.stream == "dash" and resolver is not None:
+                    transfer_options["quality"] = quality
+                try:
+                    if resolver is None:
+                        state = _download_direct(session, found, remote, plan, quality=quality, say=say, stop=halt,
+                                                 number=number, **transfer_options)
+                    else:
+                        state = download_file(media_session, remote, found.folder, found.page.url, say=say, stop=halt,
+                                              number=number, plan=plan, **transfer_options)
+                except (DownloadError, StreamError) as exc:
+                    state = _file_error(remote, exc, say, label, local=isinstance(exc, _DiskError))
+                if state not in ("failed", "dead") or remote.failure_local:
+                    break
+                if halt():
+                    state = "stopped"
+                    break
+                if not needs_resolution or not hasattr(resolver, "next_source"):
+                    break
+                available, plan = resolver.next_source(remote, remote.failure_reason, **options)
+                if available:
+                    state = ""
+        except (DownloadError, StreamError, OSError) as exc:
+            if halt():
+                state = "stopped"
+                say(label + (": пауза" if _PAUSE.is_set() else ": остановлено"))
+            else:
+                state = _file_error(remote, exc, say, label)
+        return state
+
+    # ── an episode's files ───────────────────────────────────────────────────
+    def transfer_episode(self, session, items, first_file=None):
+        found, say, single = self.found, self.say, self.single
+        for n, place, remote in items:
+            _FILE_PROGRESS.set({"file": place, "index": n})
+            if _PAUSE.is_set() and not self.stop_merge():   # «Пауза» between two files
+                self.wait_paused(place)
+            if self.stop_merge():
+                return False
+            existing = found.card_existing if single and found.card_existing and found.card_existing.is_file() else None
+            if existing:
+                say(f"{remote.title or remote.name}: уже есть в медиатеке")
+                state = "whole"
+            else:
+                state = self.one(session, n, place, remote)
+            while state == "stopped" and _PAUSE.is_set() and not self.stop_merge():
+                if not self.wait_paused(place):             # «Остановить» while paused
                     break
                 say(f"{remote.title or remote.name}" + (f" ({remote.group})" if remote.group else "")
                     + ": продолжаю с того же места")
-                state = one(n, place, remote)
-            states[place] = state
-            _set_meter(states=dict(states))
-            counts[state] += 1
+                state = self.one(session, n, place, remote)
+            if single and state in ("done", "whole"):
+                from core import video_card_import
+                try:
+                    path = existing or target_of(found.folder, remote)
+                    self.card_id = video_card_import.register(found, remote, self.settings, path)
+                except Exception as exc:  # A completed file can be registered again after a failed library write.
+                    state = _file_error(remote, str(exc) if isinstance(exc, DownloadError) else
+                                        f"Не удалось добавить видео в медиатеку: {failure_text(exc)}",
+                                        say, remote.title or remote.name)
+            self.mark(place, state)
+            _finish_progress(place)
+            if self.merger is None or not self.merger.takes(remote):     # (else: written when it is put together)
+                _written(self, self.merger.stem(remote) if self.merger else Path(remote.name).stem)
+            if first_file is not None:
+                first_file.set_result(None)
+                first_file = None
+            with self.state_lock:
+                self.counts[state] += 1
+                if state in ("failed", "dead"):
+                    self.failures.append(failure_item(remote.title or remote.name, remote.group,
+                                                      remote.failure_reason))
             if state in ("done", "whole"):
                 video_library.LIBRARY.invalidate()
             if state == "stopped":
-                break
-            if n == len(files):
-                _set_meter(download_complete=True, speed=0)
-            stem = merger.stem(remote) if merger is not None and merger.takes(remote) else None
-            if stem in pending:
-                pending[stem] -= 1
-                if pending[stem] <= 0:
-                    del pending[stem]
-                    submit_episode(stem)
-        if merger is not None:
-            if counts["stopped"] or stop_check():
-                leaving.set()
+                return False
+        return True
+
+    def fetch_episode(self, items, first_file=None):
+        if not hasattr(self.thread_client, "session"):
+            with self.state_lock:
+                self.thread_client.session = self.transfer_clients.enter_context(self.new_session())
+        return self.transfer_episode(self.thread_client.session, items, first_file)
+
+    # ── the run ──────────────────────────────────────────────────────────────
+    def go(self) -> dict:
+        merger, places, files, left = self.merger, self.places, self.files, self.left
+        groups = {}
+        for n, (place, remote) in enumerate(zip(places, files), 1):
+            stem = merger.stem(remote) if merger else Path(remote.name).stem
+            groups.setdefault(stem.casefold(), []).append((n, place, remote))
+        _will_write(self, getattr(self.found, "folder", None), list(groups) + list(left or []))
+        parallel = not self.single and len(groups) > 1 and sum(remote.kind == "video" for remote in files) >= 2
+        transfers = ThreadPoolExecutor(max_workers=EPISODE_WORKERS, thread_name_prefix="video-episode") \
+            if parallel else None
+        try:
+            if left:
+                self.say(f"Возобновляю сборку серий, оставшихся с прошлого раза: {len(left)}")
+                self.submit_episode(left[0])
+            if transfers:
+                self._two_at_once(transfers, groups)
             else:
-                _set_meter(merging=bool(merges or left), speed=0)
-                for stem in left[1:]:
-                    submit_episode(stem)
-            while merges:
-                collect_episode()
-        elif merge and found.after is not None and not counts["stopped"] and not stop_check():
+                batches = groups.values() if merger else [[(n, place, remote)]
+                            for n, (place, remote) in enumerate(zip(places, files), 1)]
+                for items in batches:
+                    if not copy_context().run(self.transfer_episode, self.session, items):
+                        break
+                    self.ready(items)
+            self._after_files()
+        finally:
+            self.leaving.set()
+            if transfers is not None:
+                transfers.shutdown(wait=True, cancel_futures=True)
+                self.transfer_clients.close()
+            if self.worker is not None:
+                from core import video_merge
+                self.worker.shutdown(wait=True, cancel_futures=True)
+                for folder in self.empty_folders:
+                    video_merge.prune_empty_folder(folder)
+            _BUSY.pop()
+            _written(self)
+            _PAUSE.clear()
             _set_meter(clear=True)
-            merged = found.after(say=say, stop=stop_check) or {}
+            video_library.LIBRARY.invalidate()
+        return self._result()
+
+    def _two_at_once(self, transfers, groups: dict) -> None:
+        # At most two active episode transfers, one active mux, and one episode queued for mux.
+        queued = deque(groups.values())
+        running = {}
+        # Give only the first picture a head start. A slow subsequent dub must leave the other slot usable.
+        first_file = Future()
+        first_start = None
+        while (queued or running) and not self.stop_merge():
+            delay = max(0.0, first_start + EPISODE_STAGGER - time.monotonic()) if (
+                running and first_start is not None and not first_file.done()) else 0.0
+            can_start = bool(queued) and len(running) < EPISODE_WORKERS and not paused()
+            if can_start and not delay:
+                items = queued.popleft()
+                signal = first_file if first_start is None else None
+                if first_start is None:
+                    first_start = time.monotonic()
+                running[transfers.submit(copy_context().run, self.fetch_episode, items, signal)] = items
+                continue
+            timeout = min(0.25, delay) if can_start else 0.25
+            if not running:
+                self.wait_paused(queued[0][0][1])
+                continue
+            watched = [*running, first_file] if can_start and delay else running
+            done, _ = wait(watched, timeout=timeout, return_when=FIRST_COMPLETED)
+            for future in done.intersection(running):
+                items = running.pop(future)
+                if future.result():
+                    self.ready(items)
+                else:
+                    self.leaving.set()
+
+    def _after_files(self) -> None:
+        """The files are done: the episodes still waiting put together (or the folder's, when there is no worker)."""
+        counts, merger, found = self.counts, self.merger, self.found
+        if not self.stop_merge() and not counts["stopped"]:
+            _set_meter(download_complete=True, speed=0)
+        if merger is not None:
+            if counts["stopped"] or self.stop_check():
+                self.leaving.set()
+            else:
+                _set_meter(merging=bool(self.merges or self.left), speed=0)
+                for stem in self.left[1:]:
+                    self.submit_episode(stem)
+            while self.merges:
+                self.collect_episode()
+        elif self.merge and found.after is not None and not counts["stopped"] and not self.stop_merge():
+            _set_meter(clear=True)
+            merged = found.after(say=self.say, stop=self.stop_check) or {}
             counts["merged"] += int(merged.get("episodes") or 0)
-    finally:
-        leaving.set()
-        if worker is not None:
-            worker.shutdown(wait=True, cancel_futures=True)
-            for folder in empty_folders:
-                video_merge.prune_empty_folder(folder)
-        _BUSY.pop()
-        _PAUSE.clear()
-        _set_meter(clear=True)
-        video_library.LIBRARY.invalidate()
-    summary = [f"скачано {counts['done']}"]
-    if counts["whole"]:
-        summary.append(f"уже были {counts['whole']}")
-    if counts["other"]:
-        summary.append(f"не тронуты (свои файлы) {counts['other']}")
-    if counts["failed"]:
-        summary.append(f"не скачаны {counts['failed']}")
-    if counts["dead"]:
-        summary.append(f"пустые на сайте {counts['dead']}")
-    if counts["merged"]:
-        summary.append(f"собрано в общие файлы серий {counts['merged']}")
-    say("Итог: " + ", ".join(summary))
-    series_id = video_library._id_for(root, found.folder)
-    result = {"done": counts["done"], "whole": counts["whole"], "failed_files": counts["failed"] + counts["dead"],
-              "folder": str(found.folder), "series": series_id, "stopped": bool(counts["stopped"] or stop_check()),
-              "states": {str(n): state for n, state in states.items()}}
-    if counts["merged"]:
-        result["merged"] = counts["merged"]
-    if (counts["failed"] or counts["dead"]) and not counts["done"] and not counts["whole"] and not result["stopped"]:
-        result["failed"] = ("Сайт не отдаёт эти файлы: они пустые, и его плеер на странице их тоже не покажет — "
-                            "поищите тайтл на другом сайте" if not counts["failed"] else
-                            "Ни один файл не скачался — причины в журнале выше")
-    return result
+
+    def _result(self) -> dict:
+        counts, failures, found = self.counts, self.failures, self.found
+        summary = [f"скачано {counts['done']}"]
+        if counts["whole"]:
+            summary.append(f"уже были {counts['whole']}")
+        if counts["other"]:
+            summary.append(f"не тронуты (свои файлы) {counts['other']}")
+        if counts["failed"]:
+            summary.append(f"не скачаны {counts['failed']}")
+        if counts["dead"]:
+            summary.append(f"пустые на сайте {counts['dead']}")
+        if counts["merged"]:
+            summary.append(f"собрано в общие файлы серий {counts['merged']}")
+        self.say("Итог: " + ", ".join(summary))
+        folder = found.folder / self.files[0].group if found.listing and self.files else found.folder
+        series_id = "" if self.single else video_library._id_for(self.root, folder)   # a list's: its first set
+        result = {"done": counts["done"], "whole": counts["whole"], "failed_files": counts["failed"] + counts["dead"],
+                  "folder": str(folder), "series": series_id,
+                  "stopped": bool(counts["stopped"] or self.stop_check()),
+                  "states": {str(n): state for n, state in self.states.items()}}
+        if self.single:
+            result["card_id"] = self.card_id
+        if counts["merged"]:
+            result["merged"] = counts["merged"]
+        if failures:
+            result["fails"] = failures
+        if (counts["failed"] or counts["dead"]) and not counts["done"] and not counts["whole"] and not result["stopped"]:
+            result["failed"] = ("Сайт не отдаёт эти файлы: они пустые, и его плеер на странице их тоже не покажет — "
+                                "поищите тайтл на другом сайте" if not counts["failed"] else
+                                "Ни один файл не скачался")
+            if counts["failed"] and len({item["why"] for item in failures}) == 1:
+                result["failed"] += ": " + failures[0]["why"]
+        return result

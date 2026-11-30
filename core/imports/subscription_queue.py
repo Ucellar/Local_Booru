@@ -19,7 +19,9 @@ def _group_key(seed: dict) -> str:
         return "md5:" + md5
     site = seed.get("site", "")
     pid = seed.get("post_id") or "?"
-    return f"site-id:{site}:{pid}"
+    key = f"site-id:{site}:{pid}"
+    media_key = (seed.get("post") or {}).get("media_key")
+    return f"{key}:{media_key}" if media_key else key
 
 
 def _seed_priority(seed: dict) -> int:

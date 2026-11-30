@@ -29,6 +29,7 @@ from typing import Callable
 _LOG = logging.getLogger("local_booru")
 SHELLS = ("web", "browser")
 GPU_FLAG = "--disable-gpu"
+FULL_TILE_RASTER_FLAG = "--disable-partial-raster"
 GPU_OFF = ("В прошлый раз программа закрылась, когда окно ещё не показало ни одной страницы: похоже, встроенный "
            "браузер не справляется с видеокартой этого компьютера. Теперь страницы рисуются без видеокарты. Вернуть "
            "как было: «Настройки → Внешний вид → Окно программы → Рисовать страницы» (со следующего запуска).")
@@ -81,22 +82,27 @@ def browser_flags(settings_file=None) -> str:
 
 
 def apply_browser_flags(settings_file=None) -> str:
-    """Puts ``browser_flags`` into QTWEBENGINE_CHROMIUM_FLAGS (keeping switches set there by hand); returns them.  The
+    """Sets the embedded browser's Chromium flags, preserving existing switches. Returns the GPU fallback flag. The
     window died before its first page last time while it drew with the graphics card: this start draws without it
     (``make`` remembers it) — unless LOCAL_BOORU_WEBVIEW_GPU=auto asks for the card."""
     flags = browser_flags(settings_file)
     _AUTO_OFF.clear()
+    web = choice(_raw_settings(settings_file)) == "web"
     gpu_asked = os.environ.get("LOCAL_BOORU_WEBVIEW_GPU", "").strip().lower() == "auto"
-    if (not flags and not gpu_asked and choice(_raw_settings(settings_file)) == "web" and died_last_time()
-            and _mark_gpu() != "off" and GPU_FLAG not in os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").split()):
+    current = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+    switches = {option.split("=", 1)[0] for option in current.split()}
+    if not flags and not gpu_asked and web and GPU_FLAG not in switches and died_last_time() and _mark_gpu() != "off":
         flags = GPU_FLAG
         _AUTO_OFF.append(True)
         _LOG.warning("The window did not show its first page last time while drawing with the graphics card: "
                      "this start draws without it")
-    if flags:
-        current = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
-        if flags not in current.split():
-            os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (current + " " + flags).strip()
+    extra = flags
+    if not extra and os.name == "nt" and web and GPU_FLAG not in switches:
+        # Repaint changed tiles fully to avoid stale fragments during navigation and playback on Windows.
+        # Chromium still uses the GPU for rasterization, compositing and video decoding where supported.
+        extra = FULL_TILE_RASTER_FLAG
+    if extra and extra not in switches:
+        os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (current + " " + extra).strip()
     return flags
 
 
@@ -112,7 +118,8 @@ def _mark() -> Path:
 
 def drawing_with_gpu() -> bool:
     """This run's built-in browser draws with the graphics card (no "--disable-gpu" among its switches)."""
-    return GPU_FLAG not in os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").split()
+    return all(option.split("=", 1)[0] != GPU_FLAG
+               for option in os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").split())
 
 
 def starting() -> None:
@@ -192,10 +199,25 @@ def _process_alive(pid: int) -> bool:
     return True
 
 
+_SAY: dict = {"say": None}
+
+
+def stage(text: str) -> None:
+    """(v5.44.229) A step of the window's making, for the startup console: at the owner's computer «создание главного
+    окна» took 30 seconds (his journal of 28.11.2026) and 1.5 on the checks' machine — the steps say which of them."""
+    say = _SAY.get("say")
+    if say is not None:
+        try:
+            say(text)
+        except Exception as exc:  # noqa: BLE001 - a word for the console never stops the window
+            _LOG.debug("startup stage not said: %s", exc)
+
+
 def make(settings: dict, *, say: Callable[[str], None] | None = None):
     """The window to show; ``say`` — a line for the startup console.  Qt's own words (the menu over a page, the
     buttons of dialogs) are put in the program's language first (``ui/qt_language.py``)."""
     say = say or (lambda _message: None)
+    _SAY["say"] = say
     try:
         from PySide6.QtWidgets import QApplication
         from ui import qt_language

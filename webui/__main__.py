@@ -12,16 +12,18 @@ started_code.install()
 
 
 def _settings_provider():
-    """Settings as the desktop program saved them; re-read when the settings file changes."""
-    from core.settings import SETTINGS_FILE, load_settings
+    """Settings as the desktop program saved them; re-read when the settings file changes — or when this run wrote
+    them (two writes milliseconds apart have one time of the file on Windows: :func:`core.settings.written`)."""
+    from core.settings import SETTINGS_FILE, load_settings, written
     state = {"stamp": None, "settings": {}}
     lock = threading.Lock()
 
     def provider() -> dict:
         try:
-            stamp = SETTINGS_FILE.stat().st_mtime_ns
+            info = SETTINGS_FILE.stat()
+            stamp = (written(), info.st_mtime_ns, info.st_size)
         except OSError:
-            stamp = 0
+            stamp = (written(), 0, 0)
         with lock:
             if stamp != state["stamp"]:
                 state["settings"] = load_settings()

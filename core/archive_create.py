@@ -197,13 +197,15 @@ def _is_base(rel: Path) -> bool:
 
 def _files(data: Path) -> list:
     """[(relative path, size)] of the regular files of «Документы\\Local_Booru» (its orders and half-copied files left
-    out; links to folders not followed)."""
+    out; links to folders not followed). Abort if the inventory of required files is incomplete."""
     out, stack = [], [Path()]
     while stack:
         rel_dir = stack.pop()
         try:
             entries = list(os.scandir(_long(data / rel_dir)))
-        except FileNotFoundError:
+        except OSError as exc:
+            if not rel_dir.parts or rel_dir.parts[0].lower() not in LOOSE:
+                raise CreateError(f"Папка {data / rel_dir} не читается: {exc}") from exc
             continue
         for entry in entries:
             rel = rel_dir / entry.name
@@ -214,7 +216,9 @@ def _files(data: Path) -> list:
                 if not entry.is_file() or entry.name.lower() in SKIP or entry.name.endswith(TMP):
                     continue
                 out.append((rel, int(entry.stat().st_size)))
-            except OSError:
+            except OSError as exc:
+                if rel.parts[0].lower() not in LOOSE or len(rel.parts) < 2:
+                    raise CreateError(f"Файл {data / rel} не читается: {exc}") from exc
                 continue
     return sorted(out)
 
@@ -273,12 +277,13 @@ def _finish(order: dict, settings: dict, say: Callable, note: Callable) -> dict:
             if rel.parts[0].lower() not in LOOSE or len(rel.parts) < 2:
                 raise CreateError(f"Файл {rel} не копируется: {exc}") from exc
             note(f"создание архива: {rel} не скопирован ({exc})")
-    main = settings_dir / "db" / MAIN_BASE
-    if (data / "db" / MAIN_BASE).is_file():
+    main_rel = Path("db") / MAIN_BASE
+    if any(rel == main_rel for rel, _size in files):
+        main = settings_dir / main_rel
         say("Проверяю копию базы…", 0, 0)
         con = None
         try:
-            con = sqlite3.connect(str(main), timeout=30)
+            con = sqlite3.connect(main.as_uri() + "?mode=rw", uri=True, timeout=30)
             word = str(con.execute("PRAGMA quick_check(1)").fetchone()[0])     # the first problem is enough
         except sqlite3.DatabaseError as exc:
             raise CreateError(f"Копия базы не читается: {exc}") from exc

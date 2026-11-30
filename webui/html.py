@@ -199,6 +199,7 @@ PAGE_CSS = {"manga": '\n<link rel="stylesheet" href="/static/manga.css">',
             "covers": '\n<link rel="stylesheet" href="/static/covers.css">',     # (v5.44.123) the menu of covers
             "downloads": '\n<link rel="stylesheet" href="/static/downloads.css">',  # (v5.44.120) «Скачать → Загрузки»
             "downloads-steam": '\n<link rel="stylesheet" href="/static/downloads-steam.css">',
+            "mylist": '\n<link rel="stylesheet" href="/static/mylist.css">',    # (v5.44.232) «Мой список»
             "help": '\n<link rel="stylesheet" href="/static/help.css">'}           # (v5.44.153) «Справка»
 PAGE_JS = {"subs": '\n<script src="/static/subs.js" defer></script>',
            "manga": '\n<script src="/static/manga.js" defer></script>',
@@ -214,6 +215,7 @@ PAGE_JS = {"subs": '\n<script src="/static/subs.js" defer></script>',
            # its own player) — before ``series`` (``video_series``)
            "hls": '\n<script src="/static/vendor/hls.light.min.js" defer></script>',
            "covers": '\n<script src="/static/covers.js" defer></script>',       # (v5.44.123) the menu of covers
+           "mylist": '\n<script src="/static/mylist.js" defer></script>',       # (v5.44.232) «Мой список»
            "archive": '\n<script src="/static/archive.js" defer></script>',
            "reader": '\n<script src="/static/reader.js" defer></script>',     # (v5.44.117) the one reader
            "dupes": '\n<script src="/static/dupes.js" defer></script>',
@@ -261,6 +263,11 @@ def page_frame(title: str, body: str, *, active: str = "posts", search: str = ""
         # (v5.44.161) «Дубли» — the gallery's tool, among its tabs (it was an item of the menu)
         dupes_on = ' active" aria-current="page' if active == "dupes" else ""
         links.append(f'<a href="/dupes" class="sections-dupes{dupes_on}">Дубли</a>')
+        # (v5.44.227) «Случайная» among the tabs, as «Манга» has it (the owner did not find the small word above the
+        # pictures): a random card of this search and section — R on the gallery's pages
+        lucky_section = section if active == "posts" else "all"
+        links.append(f'<a href="{esc(url("/random", tags=search, section=lucky_section))}" class="sections-random" '
+                     f'title="Открыть случайную картинку из найденных (R)">Случайная</a>')
         sections = f'<nav class="sections" aria-label="Разделы галереи">{"".join(links)}</nav>'
     elif tabs:
         links = [f'<a href="{esc(href)}" class="active" aria-current="page">{esc(label)}</a>' if current
@@ -279,8 +286,10 @@ def page_frame(title: str, body: str, *, active: str = "posts", search: str = ""
     taken = tuple(assets) if assets else (active,)
     manga_css = "".join(PAGE_CSS.get(key, "") for key in taken)
     page_js = "".join(PAGE_JS.get(key, "") for key in taken)
+    if set(taken).intersection(("getlink", "videos", "series")):
+        page_js = '<script src="/static/video-follow.js" defer></script>' + page_js
     data_attrs = "".join(f' data-{esc(k)}="{esc(v)}"' for k, v in (body_data or {}).items())
-    sections += _reset_notice() + _archive_notice() + update_notice()
+    sections += _reset_notice() + _archive_notice() + (update_notice() or release_notice())
     from core.version import VERSION
     return f"""<!doctype html>
 <html lang="ru" data-skin="{esc(skin)}" data-thumb="{esc(thumbs)}" data-skin-key="{esc(look["key"])}" data-gallery-skin="{esc(look["gallery"])}" data-variant="{esc(look.get("variant", "light"))}" data-variant-key="{esc(look.get("variant_key", "skin_variant"))}" data-gallery-variant="{esc(look.get("gallery_variant", "light"))}" data-content-mode="{esc(mode)}" data-motion-pref="{esc(motion)}">
@@ -330,6 +339,31 @@ def _reset_notice() -> str:
                 'следующем запуске программы. <a href="/diag/reset#reset-all">Подробнее</a></p>')
     return ('<p class="reset-notice" role="alert"><b>Заказан полный сброс библиотеки:</b> при следующем запуске '
             'программа спросит ещё раз и удалит её картинки, базу и кэш. <a href="/diag/reset#reset-all">Отменить</a></p>')
+
+
+def release_notice() -> str:
+    """(v5.44.230) «Вышла новая версия …» for the built program (``core/release_check``): the line with a link to the
+    releases page and «Позже».  The page is never held: the question to GitHub is a thread's."""
+    from core import release_check, version
+    from webui import service
+    try:
+        server = service.running()
+        settings = server.settings() if server is not None else {}
+    except Exception:  # noqa: BLE001 - a page is built all the same
+        settings = {}
+    try:
+        release_check.due(settings)
+        found = release_check.waiting(settings)
+    except OSError:
+        return ""
+    if not found:
+        return ""
+    return (f'<p class="update-notice release-notice" role="status" data-release="{esc(found)}">'
+            f'<span class="update-said"><b>Вышла новая версия {esc(found)}.</b> Сейчас работает '
+            f'{esc(version.VERSION)}.</span><span class="update-act">'
+            f'<a class="button primary" href="{esc(release_check.PAGE)}" target="_blank" rel="noopener">Скачать</a> '
+            f'<button type="button" class="link" data-action="release-later" data-release="{esc(found)}">Позже</button>'
+            f'<span class="action-status" role="status"></span></span></p>')
 
 
 def update_notice() -> str:

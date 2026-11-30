@@ -23,6 +23,10 @@ class SiteUnavailable(Exception):
         self.transient = transient
 
 
+class BrowserVerificationRequired(SiteUnavailable):
+    """The response is a browser verification page."""
+
+
 class TextBody(str):
     """A 2xx answer that is not JSON (XML, HTML, plain text), returned only on request."""
 
@@ -80,10 +84,71 @@ class Site(Availability):
     def fetch_post(self, post_id: str) -> Post | None:
         raise NotImplementedError
 
+    def fetch_link_posts(self, post_id: str) -> list[tuple[Post, dict]]:
+        """The downloadable entries of a concrete post URL."""
+        from core.grabber.link import raw_of
+        post = self.fetch_post(post_id)
+        return [(post, raw_of(post))] if post is not None else []
+
     def post_url(self, post_id: str) -> str:
         if not self.post_path:
             raise NotImplementedError
         return self.root + self.post_path.format(id=post_id)
+
+    def browser_search_path(self, query: str, page: int, limit: int) -> str | None:
+        """(v5.44.204) The path and query, on this site's own origin, of a page of its tag search that answers its posts
+        as JSON — the grabber opens it in the program's window when the site asks browsers for a check before its posts
+        (the person passes the check there, the page's posts come back to the grabber).  ``page`` counts from 0.
+        None — the site has no such page, or its rules for programs keep a browser's agent away (e621, Danbooru)."""
+        return None
+
+    def browser_posts(self, data) -> list:
+        """The posts (dicts, as :meth:`search_tags` reads them) of the page :meth:`browser_search_path` named."""
+        from core.parser.util import post_dicts
+        return post_dicts(data)
+
+    # ── (v5.44.210) the grabber's site window (ui/grab_site_session.py) ─────
+    login_path = ""               # the engine's sign-in page under the site's root
+
+    def browser_page_path(self, query: str) -> str:
+        """The site's own page (for a person) of a tag search — where the grabber's site window opens; "/" — its main
+        page."""
+        return "/"
+
+    def login_page(self) -> str:
+        """The site's sign-in page: the one of «Сайты и ключи» when it is a page of the site (not just its address),
+        else the engine's (``login_path``); "" — none known."""
+        from urllib.parse import urlparse
+        from core.site_browser import site_of
+        written = str(self.cfg.get("login_url") or "").strip()
+        try:
+            parsed = urlparse(written)
+        except ValueError:
+            parsed = urlparse("")
+        if (parsed.scheme == "https" and parsed.hostname and site_of(parsed.hostname) == site_of(self.host)
+                and parsed.path not in ("", "/")):
+            return written
+        return self.login_path
+
+    def browser_pass_allowed(self) -> bool:
+        """The grabber may ask the site with what the program window's browser got there (its cookies and its
+        User-Agent): not e621 and Danbooru — their rules for programs: never a browser's User-Agent (rule 18)."""
+        from core import site_agent
+        return not site_agent.is_own(self.host)
+
+    def browser_check(self, html: str, url: str = "") -> bool:
+        """The page the window's browser shows is this site's own check (one the common marks of
+        ``ui/grab_site_session.CHECK_MARKS`` miss)."""
+        return False
+
+    def window_cookies(self, cookies: list) -> list:
+        """Which of the site's cookies of the window go with the program's requests to the site."""
+        return list(cookies)
+
+    def browser_auth_header(self) -> dict | None:
+        """A header with the person's key for the search page the window's browser asks (:meth:`browser_search_path`),
+        when the key goes in a header (Basic login:key) and not in the page's address."""
+        return None
 
     def search_query(self, query: str, limit: int = 3) -> list:
         """Tag-query search (used for pixiv_id:/source: relays). Optional."""
@@ -154,13 +219,14 @@ class Site(Availability):
         return f"HTTP {response.status_code}: {reason}"
 
     def get_json(self, url: str, *, params=None, headers=None, auth=None,
-                 soft: bool = False, accept_text: bool = False):
+                 soft: bool = False, accept_text: bool = False, verification_html=None):
         """GET an API URL and return parsed JSON (dict or list); None for HTTP 404.
 
         Anything that is not a real answer raises SiteUnavailable (see its docstring).
         soft=True: optional relay query — a refusal must not switch the whole site off.
         accept_text=True: return a TextBody for 2xx answers that are not JSON
-        (Gelbooru-style XML, the ATF verification page) instead of raising.
+        (such as Gelbooru-style XML) instead of raising.
+        verification_html: recognize a site's verification markup before interpreting HTTP status.
         """
         try:
             response = self.http.get(url, params=params, headers=headers, auth=auth)
@@ -172,7 +238,11 @@ class Site(Availability):
             # refreshes cookies.  Files are not held back because of it (see Availability).
             self.disable(f"Cloudflare (HTTP {status}) — открой сайт в браузере, пройди проверку "
                          "и обнови cookies через расширение Companion")
-            raise SiteUnavailable(f"Cloudflare (HTTP {status})", transient=False)
+            raise BrowserVerificationRequired(f"Cloudflare (HTTP {status})", transient=False)
+        if verification_html is not None and "json" not in response.headers.get("content-type", "").lower():
+            text = (response.text or "").lstrip()
+            if text.startswith("<") and verification_html(text):
+                raise BrowserVerificationRequired("Сайт требует проверку в браузере", transient=False)
         if status in (401, 403):
             reason = self.authorization_error(response)
             if not soft:

@@ -237,6 +237,9 @@ def title_page(req: Request) -> Response:
                   if state["last"] is not None and target.id != title.chapters[0].id else "")
                + (f'<a class="m-button m-quiet" href="{esc(more)}" data-title-page>Докачать</a>' if more else "")
                + "</div>")
+    buttons += phone.take_box(title.title, "manhwa", [                # (v5.44.234) «Взять с собой»
+        {"href": f"/m/manhwa/r/{c.id}", "label": c.label, "read": c.id in state["read"]} for c in title.chapters
+        if c.pages])
     from core import content_marks as CM               # (v5.44.122) «Это хентай» / «Это не хентай», as the computer's
     buttons += phone.mark_box("manhwa", title.id, CM.manhwa_verdict(title))
     text = str(title.info.get("description") or "").strip()
@@ -262,7 +265,7 @@ def title_page(req: Request) -> Response:
             f'<ol class="mh-chapters m-chapters" data-order="desc" aria-label="Главы">{_chapter_rows(title, state)}'
             f'</ol></section></div>')
     return phone.page(title.title, body, active="manhwa", heading="Вся манхва", back="/m/manhwa",
-                      top=phone.mode_switch(), scripts=("manhwa",))
+                      top=phone.mode_switch(), scripts=("manhwa", phone.TAKE_SCRIPT))
 
 
 # ── /m/manhwa/r/<chapter id> — (v5.44.117) the one reader of the program (webui/pages/reader.py) ──────────────────

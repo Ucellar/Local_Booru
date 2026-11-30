@@ -25,6 +25,8 @@ HELD_WORDS = "Не сохранилось: файл настроек стран�
 THUMB_SIZES = {"s", "m", "l"}
 MANGA_STRIP_PLACES = ("bottom", "side", "off")     # the strip of page thumbnails in the manga reader
 MANGA_SETS = ("on", "off")                         # (v5.44) the parts of one work as one tile of «Вся манга»
+MANGA_SPREAD = ("auto", "on", "off")               # (v5.44.233) two pages side by side in the reader
+MANGA_FLIP = ("book", "off")                       # (v5.44.235) a page turned as in a book (reader.js: the leaf)
 POST_FIT = ("fit", "original")                     # a card's picture: fitted to the window, or in its own size
 FIT_NOTE = ("on", "off")                           # the box «Картинка уменьшена под окно» (the «r34» look)
 VIDEO_AUTONEXT = ("on", "off")                     # the tab «Видео»: the next episode starts by itself
@@ -185,6 +187,10 @@ def save(update: dict) -> dict:
         clean["thumbs"] = str(update["thumbs"])
     if "manga_strip" in update and str(update["manga_strip"]) in MANGA_STRIP_PLACES:
         clean["manga_strip"] = str(update["manga_strip"])
+    if "manga_spread" in update and str(update["manga_spread"]) in MANGA_SPREAD:
+        clean["manga_spread"] = str(update["manga_spread"])
+    if "manga_flip" in update and str(update["manga_flip"]) in MANGA_FLIP:
+        clean["manga_flip"] = str(update["manga_flip"])
     if "manga_sets" in update and str(update["manga_sets"]) in MANGA_SETS:
         clean["manga_sets"] = str(update["manga_sets"])
     if "post_fit" in update and str(update["post_fit"]) in POST_FIT:
@@ -217,7 +223,7 @@ def save(update: dict) -> dict:
     if "manhwa_feed_how" in update and str(update["manhwa_feed_how"]) in ("new", "popular"):
         clean["manhwa_feed_how"] = str(update["manhwa_feed_how"])
     # (v5.44.90) «Лента» of «Манга», «Манхва», «Видео»: what was chosen there last (the address's words)
-    for key in ("feed_manga", "feed_manhwa", "feed_video"):
+    for key in ("feed_manga", "feed_manhwa", "feed_video", "feed_video_sfw", "feed_video_nsfw"):
         if key in update and len(str(update[key])) <= 4000 and not re.search(r"[\s<>\"']", str(update[key])):
             clean[key] = str(update[key])
     # (v5.44.165) The file through ``core.file_safety`` (rule 14), as the settings and the subscriptions are kept.

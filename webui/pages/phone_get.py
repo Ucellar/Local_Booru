@@ -91,16 +91,17 @@ def page(req: Request) -> Response:
         return Response.redirect(T.address_for(asked, req.settings, phone=True, branch=req.arg("b").strip()))
     sfw = content_mode.mode() == "sfw"
     # (v5.44.116) the sites' names — the server's lists (``manhwa_get.site_names``), the ones of hentai not in «SFW»
-    sites, adult_sites = manhwa_get.hint_sites(not sfw)
+    sites = ", ".join(manhwa_get.site_names())
     # (v5.44.122, the mockup E) what the field understands — as the computer's: what is pasted and the mark it gets
     # under the field; a name too, and (not in «SFW») a post of a booru site, nhentai; under the results
     rows = [("название", "Название — поиск по сайтам"), ("тайтл манги, манхвы", "Манга и манхва · Remanga")]
     if not sfw:
         rows += [("пост booru", "Галерея (booru) · Danbooru"), ("nhentai: ссылка, номер", "Хентай · nhentai")]
-    rows.append(("сериал или серия", "Видео"))
+    rows.append(("тайтл, серия, видеофайл или плейлист", "Видео"))
     more = [f"Манга и манхва — тайтл на {esc(sites)}; по названию ищется сразу на всех, кроме "
             f"{esc(' и '.join(manhwa_get.LINK_ONLY))}.",
-            f"Видео — страница тайтла или серии ({esc(_video_sites(req.settings))})."]
+            f"Видео — страница тайтла или серии ({esc(_video_sites(req.settings))}), прямая ссылка на видеофайл, "
+            "поток HLS (.m3u8) или запись DASH (.mpd)."]
     if not sfw:
         more.append(f"Хентай — тайтл на {esc(', '.join(manhwa_get.site_names(adult=True)))}; галерея nhentai — "
                     "ссылка или номер; пост booru-сайта — его карточка, «В галерею» скачает его.")
@@ -113,8 +114,7 @@ def page(req: Request) -> Response:
     # computer's board); until then the downloads going were a section at the foot of this page
     from webui.pages import downloads
     body = downloads.phone_chips("link") + f"""
-<section class="m-get" data-get data-merge="{'1' if merge else ''}"{' data-autofind="1"' if at_once else ''}
-  data-sites="{esc(sites)}" data-adult-sites="{esc(adult_sites)}">
+<section class="m-get" data-get data-merge="{'1' if merge else ''}"{' data-autofind="1"' if at_once else ''}>
   <form class="m-get-ask" data-get-form>
     <label class="m-field m-get-field">{phone.svg(LINK_ICON, size=20)}<span class="m-sr">Ссылка или название</span>
       <input name="url" type="text" enterkeyhint="search" autocomplete="off" autocapitalize="off"

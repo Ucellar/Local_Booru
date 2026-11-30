@@ -29,7 +29,8 @@
   const doneAll = donePanel.querySelector("[data-done-all]");
   const dutiesList = box.querySelector(".dl-duties");
   const steamBoard = box.querySelector("[data-steam-downloads]");
-  const steam = steamBoard && LB.createSteamDownloads?.(steamBoard, send);
+  const steam = steamBoard && LB.createSteamDownloads?.(steamBoard, send,
+    async () => (await getJson("/api/downloads/state?steam=1")).steam, say);
   const steamSelected = () => steam && document.documentElement.dataset.skin === "steam";
   const STATES = { running: "идёт", paused: "пауза", stopping: "останавливается", waiting: "ждёт ответа",
     restoring: "с прошлого запуска" };
@@ -179,11 +180,12 @@
       clearTimeout(timer);
     } else tick();
   });
-  if (steam) new MutationObserver(() => {
+  if (steam) new MutationObserver((changes) => {
+    if (changes[0].oldValue === document.documentElement.dataset.skin) return;
     steam.endDrag();
     if (!steamSelected()) steam.paint(null);
     poke();
-  }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin"] });
+  }).observe(document.documentElement, { attributes: true, attributeOldValue: true, attributeFilter: ["data-skin"] });
 
   function paint(st) {
     queueRev = st.queue_rev;
@@ -392,7 +394,8 @@
           if (mine.id !== null) parts.pre.textContent = "";
           mine.id = st.id;
         }
-        const lines = (st.log || []).map((l) => l.text);
+        // (v5.44.215) each line with its time: a journal copied for help tells how long each step took
+        const lines = (st.log || []).map((l) => lineTime(l.t) + l.text);
         if (lines.length) {
           const stick = parts.pre.scrollTop + parts.pre.clientHeight >= parts.pre.scrollHeight - 30;
           parts.pre.textContent += (parts.pre.textContent ? "\n" : "") + lines.join("\n");
@@ -403,6 +406,12 @@
       if (parts.log === mine && !document.hidden) mine.timer = setTimeout(ask, 1500);
     };
     ask();
+  }
+
+  function lineTime(stamp) {
+    const at = new Date((Number(stamp) || 0) * 1000);
+    if (!stamp || Number.isNaN(at.getTime())) return "";
+    return [at.getHours(), at.getMinutes(), at.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":") + "  ";
   }
 
   // ── «Очередь» ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -577,15 +586,33 @@
   const SIGNS = { ok: "check", part: "warn", fail: "warn", stop: "stop" };
   const openEarlier = new Set();      // the titles whose earlier downloads are unfolded (kept while the list is drawn anew)
 
+  const doneFilter = donePanel.querySelector("[data-done-filter]");
+  let doneRequest = 0;
+  doneFilter.addEventListener("change", () => {
+    showAll = false;
+    loadDone();
+  });
+
   async function loadDone() {
+    const request = ++doneRequest;
+    const query = new URLSearchParams({status: doneFilter.value, all: showAll ? "1" : "0"});
     let st;
-    try { st = await getJson("/api/downloads/done" + (showAll ? "?all=1" : "")); } catch (_) { return; }
+    try { st = await getJson("/api/downloads/done?" + query); } catch (_) { return; }
+    if (request !== doneRequest) return;
+    doneEmpty.textContent = doneFilter.value ? "За 7 дней таких результатов нет." : "За последние 7 дней загрузок не было.";
     const before = places(doneList);
     doneList.textContent = "";
     (st.rows || []).forEach((r) => doneList.append(doneRow(r)));
     settle(doneList, before);
     doneEmpty.hidden = (st.rows || []).length > 0;
     doneAll.hidden = showAll || (st.total || 0) <= (st.rows || []).length;
+  }
+
+  function addFailures(body, failures) {
+    if (!failures || !failures.length) return;
+    const ul = el("ul");
+    failures.forEach((f) => ul.append(el("li", "", f)));
+    body.append(ul);
   }
 
   function doneRow(r) {
@@ -598,11 +625,7 @@
     const top = el("div", "dl-res-top");
     top.append(el("span", "dl-kind", r.kind || ""), el("b", "", r.title || ""), el("time", "", r.when || ""));
     body.append(top, el("p", "", r.what || ""));
-    if ((r.fails || []).length) {
-      const ul = el("ul");
-      r.fails.forEach((f) => ul.append(el("li", "", f)));
-      body.append(ul);
-    }
+    addFailures(body, r.fails);
     if (r.note) body.append(el("p", "dl-note", r.note));   // (v5.44.146) where the chapters were looked for
     // (v5.44.151) the title's downloads before this one — folded: a title is one row, not a row a download
     if (r.earlier && (r.earlier.lines || []).length) {
@@ -614,7 +637,9 @@
       r.earlier.lines.forEach((line) => {
         const item = el("li", line.sign || "");
         if (line.when) item.append(el("time", "", line.when));
-        item.append(el("span", "", line.what || ""));
+        const result = el("div", "", line.what || "");
+        addFailures(result, line.fails);
+        item.append(result);
         ol.append(item);
       });
       fold.append(ol);
@@ -629,6 +654,18 @@
         if (reply && reply.href) window.location.assign(reply.href);
       });
       tools.append(b);
+    }
+    if (r.retry_files && r.retry_files.length) {
+      const select = el("select");
+      select.setAttribute("aria-label", "Серия и озвучка для повтора");
+      for (const file of r.retry_files) {
+        const option = el("option", "", file.label);
+        option.value = String(file.index);
+        select.append(option);
+      }
+      const one = button("dl-btn", "Повторить выбранный файл", "retry");
+      one.addEventListener("click", () => send("/api/downloads/retry", {id: r.id, file: Number(select.value), phone}, one));
+      tools.append(select, one);
     }
     if (r.open) {
       const a = el("a", "dl-link", "Открыть");

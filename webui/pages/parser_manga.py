@@ -65,6 +65,8 @@ def _folder_set_id(key: str) -> str:
 def _when(stamp: int) -> str:
     if not stamp:
         return "позже"
+    if stamp <= time.time():
+        return "по очереди"
     now = time.localtime()
     then = time.localtime(stamp)
     if then.tm_yday == now.tm_yday and then.tm_year == now.tm_year:
@@ -613,6 +615,8 @@ def _row(settings: dict, row: dict, live: bool, counted: bool, items: dict) -> s
         work = next((w for w in works if w["state"] == "wait"), works[0])
         check_cls, check_title = "now", words
         check.append(f'<span>{esc(work.get("by", ""))} — <b>проверю {esc(_when(work.get("later_at", 0)))}</b></span>')
+        if work.get("checked_at"):
+            check.append(f'<span class="pm-sub">Последняя проверка {_ago(work["checked_at"])}</span>')
         went_title = "Пока никуда"
         went.append("<span>ни в «Мангу», ни на booru-сайты: без подтверждения ничего не делается</span>")
     else:
@@ -702,10 +706,10 @@ def total(settings: dict) -> int:
     return int(PM.summary(settings).get("total") or 0)
 
 
-def body(settings: dict, *, wanted: str = "all", every: bool = False) -> str:
+def body(settings: dict, *, wanted: str = "all", every: bool = False, data: dict | None = None) -> str:
     """The block's inside (the page and ``/api/parser/manga`` give the same)."""
     from core import manga_detect as MD, manhwa_search as MS, manhwa_sources as S, parser_manga as PM
-    data = PM.summary(settings)
+    data = PM.summary(settings) if data is None else data
     live = _live()
     asked = esc(", ".join(s.label for s in MS.sources()))            # (v5.44.169) the sites a name is searched on
     by_link = esc(", ".join(s.label for s in S.SOURCES if s.readable and not s.by_name))
@@ -718,7 +722,8 @@ def body(settings: dict, *, wanted: str = "all", every: bool = False) -> str:
             continue                                    # (only a сборка's or a manga of parts' row opens)
         item = items.get(row["key"]) or {}
         try:
-            row["notes"] = PM.notes_of(MD.Candidate.of(item.get("cand") or {}))
+            row["notes"] = item.get("notes") or PM.notes_of(MD.Candidate.of(item.get("cand") or {}),
+                                                          inspect_pages=False)
         except OSError:
             row["notes"] = []
     groups = {"all": rows, "manga": [r for r in rows if r["state"] in ("manga", "part")],
@@ -913,7 +918,7 @@ def state(req: Request) -> Response:
                                                               "again_link")}
                        for w in r["works"]]}
             for r in data["rows"]]
-    return Response.json({"ok": True, "html": body(req.settings, wanted=wanted, every=every), "live": _live(),
+    return Response.json({"ok": True, "html": body(req.settings, wanted=wanted, every=every, data=data), "live": _live(),
                           "fast": _fast(data["rows"]),
                           "rev": PM.STORE.rev, "rows": rows,
                           "counts": {k: data[k] for k in ("total", "manga", "not", "wait", "check", "later",

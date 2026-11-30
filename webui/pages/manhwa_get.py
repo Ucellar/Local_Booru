@@ -418,11 +418,19 @@ def find_state(req: Request) -> Response:
         if stamp and (id(found), stamp) != entry.stamp:  # chapters came (or went) since the search: as they are now
             found.have = D.owned_chapters(folder, found.title)
             entry.stamp = (id(found), stamp)
+        waits = {}
         if (folder / D.LB_DIR / D.SOURCE_FILE).is_file():  # (v5.44.116) «Новые главы» as a download of it left them
             stored = D.read_source(folder)
             found.follow_on = D.follow_choice(stored)
             found.helpers_on = bool(stored.get("helpers_on", True))   # (v5.44.119) its page's box saved at once
+            waits = D.not_given(stored, found)
         public = found.public()
+        if waits:                                    # (v5.44.232) said on the title's page, not only in the journal
+            from core.download_history import CHAPTERS, plural
+            public["notes"] = [*(public.get("notes") or []),
+                               f"Сайты тайтла не отдают программе {plural(len(waits), CHAPTERS)} из новых (нет на "
+                               f"сайте, платные или закрыты от программ). Ночная проверка спросит их снова "
+                               f"{D.day_of(min(waits.values()))}; «Скачать» здесь спросит сейчас."]
         from webui import content_mode
         from types import SimpleNamespace
         from webui.pages.title import chips_of, hand_mark, people_of

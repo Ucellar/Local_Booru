@@ -13,6 +13,7 @@ from pathlib import Path
 from core.paths import SETTINGS_DIR
 from core.media_utils import file_md5
 from core.quiet import passed as let_pass
+from core.file_safety import replace_retrying
 
 DELETED_FILES_FILE = SETTINGS_DIR / "deleted_files_ignore.json"
 _MIGRATION_MARK = SETTINGS_DIR / "deleted_files_ignore.migrated_to_sqlite"
@@ -52,7 +53,7 @@ def _save_legacy(data: dict) -> None:
     DELETED_FILES_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = DELETED_FILES_FILE.with_suffix(DELETED_FILES_FILE.suffix + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(DELETED_FILES_FILE)
+    replace_retrying(tmp, DELETED_FILES_FILE)
     _CACHE = data
     _CACHE_MTIME = DELETED_FILES_FILE.stat().st_mtime_ns
 

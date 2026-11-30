@@ -5,6 +5,7 @@ Pillow==12.3.0
 ImageHash==4.3.2
 numpy==2.4.6
 requests==2.34.2
+requests-toolbelt==1.0.0
 beautifulsoup4==4.15.0
 opencv-python==5.0.0.93
 PyMuPDF==1.28.0
@@ -19,3 +20,4 @@ cryptography==50.0.2
 bcrypt==5.0.0
 PyNaCl==1.6.2
 invoke==3.0.3
+playwright==1.63.0

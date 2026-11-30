@@ -5,6 +5,15 @@ import time
 import threading
 from pathlib import Path
 
+if __name__ == "__main__" and sys.argv[1:2] == ["--ordinary-public-player"]:
+    from core.site_camoufox_worker import WORKER
+    exec(WORKER, {"__name__": "__main__"})
+    sys.exit(0)
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--episode-preview"]:
+    from core.video_preview import decode
+    sys.exit(decode(*sys.argv[2:]))
+
 # (v5.44.165) The program lives on the code it started with (core/started_code.py): an update copied into the folder
 # while it runs works from the next start, whole — before anything else of the program is imported.
 from core import started_code
@@ -37,21 +46,25 @@ def _startup_log_path() -> Path:
 _STARTUP_LOG_FILE = _startup_log_path()
 
 
-def _startup_log(message: str) -> None:
-    global _STARTUP_LAST_STEP
-    _STARTUP_LAST_STEP = str(message)
+def _write_startup_line(message: str) -> None:
     stamp = time.strftime("%H:%M:%S")
     elapsed = time.time() - _STARTUP_T0
     line = f"[{stamp} +{elapsed:6.1f}s] STARTUP: {message}"
     try:
-        print(line, flush=True)
-    except Exception:
-        let_pass("app._startup_log")
-    try:
         with _STARTUP_LOG_FILE.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
     except Exception:
-        let_pass("app._startup_log#2")
+        let_pass("app._write_startup_line")
+    try:
+        print(line, flush=True)
+    except Exception:
+        let_pass("app._write_startup_line#2")
+
+
+def _startup_log(message: str) -> None:
+    global _STARTUP_LAST_STEP
+    _STARTUP_LAST_STEP = str(message)
+    _write_startup_line(message)
 
 
 def _ensure_startup_console() -> None:
@@ -71,12 +84,13 @@ def _ensure_startup_console() -> None:
             kernel32.SetConsoleCP(65001)
         except Exception:
             let_pass("app._ensure_startup_console")
-        # pythonw.exe starts with stdout/stderr detached. Rebind them to the
-        # newly allocated console so print/logging becomes visible immediately.
+        # Keep redirected streams synchronous. The physical console may
+        # suspend writes while a user selects text.
         try:
-            sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
-            sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
-            sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
+            from core.console_output import install_windows_console_output
+            install_windows_console_output(kernel32.GetConsoleMode)
+            if sys.stdin is None:
+                sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
         except Exception:
             let_pass("app._ensure_startup_console#2")
     except Exception:
@@ -91,15 +105,7 @@ def _startup_heartbeat() -> None:
         time.sleep(5.0)
         if _STARTUP_DONE:
             break
-        try:
-            stamp = time.strftime("%H:%M:%S")
-            elapsed = time.time() - _STARTUP_T0
-            line = f"[{stamp} +{elapsed:6.1f}s] STARTUP: ещё запускается; текущий этап: {_STARTUP_LAST_STEP}"
-            print(line, flush=True)
-            with _STARTUP_LOG_FILE.open("a", encoding="utf-8") as f:
-                f.write(line + "\n")
-        except Exception:
-            let_pass("app._startup_heartbeat")
+        _write_startup_line(f"ещё запускается; текущий этап: {_STARTUP_LAST_STEP}")
 
 
 def _enable_console_logging() -> None:
@@ -146,7 +152,59 @@ except Exception:
     let_pass("app#3")
 
 from core.settings import load_settings
-from core.tagger import cleanup_preview_cache
+# (v5.44.229) ``core.tagger`` is not imported here any more: it brings the whole parser with it (requests, bs4, lxml,
+# numpy, imagehash) — read from the disk before the window could be shown, for one function that cleans old previews.
+# That cleaning goes after the window is shown, in a thread (``_previews_later``).
+
+
+_previews_settings: dict = {}
+
+
+def _previews_later(settings: dict) -> None:
+    """(v5.44.229) The old previews are cleaned once the window is shown, in a thread of its own: it used to stand
+    before the window (1–2 seconds of the disk, and the import of the whole parser before them)."""
+    def run() -> None:
+        try:
+            from core.tagger import cleanup_preview_cache
+            began = time.time()
+            cleanup_preview_cache(dict(settings))
+            _startup_log(f"очистка кэша превью завершена ({time.time() - began:.1f} с, после показа окна)")
+        except Exception as exc:  # noqa: BLE001 - old previews stay until the next start
+            _write_startup_line(f"очистка кэша превью не удалась: {type(exc).__name__}: {exc}")
+    if settings:
+        threading.Thread(target=run, name="previews-clean", daemon=True).start()
+
+
+def _another_copy_by_the_clock() -> bool:
+    """(v5.44.231) A copy of the program whose window is hidden to the clock runs already (``core/tray_mark``):
+    it is asked to show its window, and this copy ends — two copies must not open one archive.  True — this copy
+    ends.  The other one does not answer — the person chooses: wait for it no more and start, or leave."""
+    try:
+        from core import tray_mark
+        other = tray_mark.other_copy()
+    except Exception as exc:  # noqa: BLE001 - no mark read: the program starts as before
+        _write_startup_line(f"отметка «свёрнута к часам» не прочитана: {type(exc).__name__}: {exc}")
+        return False
+    if not other:
+        return False
+    _startup_log(f"программа уже запущена и свёрнута к часам (процесс {other}): прошу её показать окно")
+    if tray_mark.ask_show():
+        _startup_log("запущенная программа показала окно; эта копия закрывается")
+        return True
+    from PySide6.QtWidgets import QMessageBox
+    box = QMessageBox()
+    box.setIcon(QMessageBox.Warning)
+    box.setWindowTitle("Local Booru уже запущена")
+    box.setText("Local Booru уже работает — её окно свёрнуто к часам, но на просьбу показаться она не ответила.\n\n"
+                "Откройте её значком возле часов. Если значка нет — программа зависла: запустить ещё одну?")
+    start = box.addButton("Запустить ещё одну", QMessageBox.AcceptRole)
+    leave = box.addButton("Не запускать", QMessageBox.RejectRole)
+    box.setDefaultButton(leave)
+    box.exec()
+    if box.clickedButton() is start:
+        tray_mark.shown()                             # that copy's mark is no word any more
+        return False
+    return True
 
 
 def _workspace_available_or_restart() -> bool:
@@ -402,6 +460,9 @@ def main() -> int:
     if not _workspace_available_or_restart():
         _STARTUP_DONE = True
         return 3
+    if _another_copy_by_the_clock():
+        _STARTUP_DONE = True
+        return 0
     try:
         _startup_log("загрузка настроек для первых вопросов")
         _settings_for_pixmap = load_settings()
@@ -584,9 +645,7 @@ def main() -> int:
                 record_health_event(_startup_settings, "ok", str(_db_startup_results.get("db_integrity", "quick_check ok")))
             except Exception as _health_event_error:
                 _applog.warning("Could not record DB health event: %s", _health_event_error)
-        _startup_log("очистка кэша превью")
-        cleanup_preview_cache(_startup_settings)
-        _startup_log("очистка кэша превью завершена")
+        _previews_settings.update(_startup_settings or {})     # (v5.44.229) cleaned after the window is shown
         _startup_log("очистка .part файлов")
         from core.file_safety import cleanup_partial_files
         from core.paths import result_output_base
@@ -725,8 +784,20 @@ def main() -> int:
     except Exception as _browser_companion_error:
         _applog.warning("Browser companion API startup failed: %s", _browser_companion_error)
 
+    # (v5.44.221) the MCP server for AI apps, when «Настройки → ИИ (MCP)» lets them in (core/mcp_server.py)
+    try:
+        from core import mcp_server as _mcp
+        from core.shutdown import register as _shutdown_register
+        _mcp_why = _mcp.apply()
+        if _mcp_why:
+            _applog.warning("MCP: %s", _mcp_why)
+        _shutdown_register("MCP server", _mcp.stop)
+    except (ImportError, OSError, ValueError) as _mcp_error:
+        _applog.warning("MCP server startup failed: %s", _mcp_error)
+
     _startup_log("главное окно показано; запуск завершён")
     _STARTUP_DONE = True
+    _previews_later(_previews_settings)
 
     # v163: run slow SQLite health checks only after the UI is visible.
     # A 400+ MB database can spend minutes in PRAGMA quick_check after a bad

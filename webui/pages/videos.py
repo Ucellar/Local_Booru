@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from core import video_library as V
-from core.video_probe import human_duration
+from core.video_probe import VIDEO_MIME_TYPES, human_duration
 from webui import data
 from webui.html import esc, page_frame, paginator, rows_attrs, rows_per_page, url
 from webui.server import Request, Response
@@ -44,19 +44,15 @@ SEARCH_SITES = (("hentasis1.top", "https://hentasis1.top/index.php?do=search&sub
 EXAMPLES = {"hentasis1.top": "https://hentasis1.top/…", "YummyAnime": "https://old.yummyani.me/catalog/item/…"}
 MANY = 10                              # a list longer than this (voice-overs) shows its first ones and «ещё N»
 
-for _ext, _type in ((".mkv", "video/x-matroska"), (".webm", "video/webm"), (".m4v", "video/mp4"), (".mp4", "video/mp4"),
-                    (".mov", "video/quicktime"), (".avi", "video/x-msvideo"), (".flv", "video/x-flv"),
-                    (".wmv", "video/x-ms-wmv"), (".ts", "video/mp2t")):
-    mimetypes.add_type(_type, _ext)
-
-
 def register(router) -> None:
     router.add("GET", r"/videos", index)
     router.add("GET", r"/videos/s/(?P<id>[0-9a-f]{12})", series_page)
     router.add("GET", r"/videos/cover/(?P<id>[0-9a-f]{12})", cover)
+    router.add("GET", r"/videos/cover/yummy/(?P<alias>[A-Za-z0-9][A-Za-z0-9_-]{0,200})", yummy_cover)
     router.add("GET", r"/videos/frame/(?P<id>[0-9a-f]{12})", frame)
     router.add("GET", r"/videos/file/(?P<id>[0-9a-f]{12})", episode_file)
     router.add("GET", r"/videos/subs/(?P<id>[0-9a-f]{12})", episode_subs)
+    router.add("GET", r"/api/videos/skips/(?P<id>[0-9a-f]{12})", episode_skips)
     router.add("POST", r"/api/videos/progress", progress)
     router.add("POST", r"/api/videos/tracks", tracks_choice)
     router.add("POST", r"/api/videos/folder", make_folder)
@@ -98,6 +94,7 @@ def tabs_of(req: Request, show: str) -> tuple:
             tabs.append((label, url("/videos", tags=tags, show=key), key == show))
         if key == "series":
             tabs.append(("Лента", "/videos/feed", show == "feed"))
+            tabs.append(("Мой список", "/videos/list", show == "list"))     # (v5.44.232) webui/pages/mylist.py
     # (v5.44.89) no «Скачать с сайта» here: the owner — «убрать кнопку скачать … оставив только вкладку
     # "скачать" потому что переход с видео скачивание переносит на старое окно»; the menu's «Скачать» alone
     return tuple(tabs)
@@ -165,12 +162,18 @@ def _episode(req: Request) -> tuple[V.Series | None, V.Episode | None]:
     return V.LIBRARY.episode(root, req.params["id"]) if Path(root).is_dir() else (None, None)
 
 
-def _stamp(series: V.Series) -> str:
+def _stamp(series: V.Series, settings: dict | None = None) -> str:
+    from core import video_download_covers
     try:
         st = Path(series.poster).stat() if series.poster else None
     except OSError:
         st = None
-    return f"{int(st.st_mtime)}-{st.st_size}" if st else f"{int(series.mtime)}"
+    local = f"{st.st_mtime_ns:x}-{st.st_size:x}" if st else f"{int(series.mtime)}"
+    address = video_download_covers.series_address(series)
+    if video_download_covers.anime_source(address, settings or {})[0]:
+        return f"{local}-yummy2-{video_download_covers.anime_stamp(address)}"
+    site = video_download_covers.site_stamp(address)
+    return f"{local}-{site}" if site else local
 
 
 def _matches(series: V.Series, query: str) -> bool:
@@ -212,7 +215,7 @@ def series_counts(series: V.Series) -> dict:
     return {"total": total, "disk": len(own), "watched": len(seen)}
 
 
-def _series_card(series: V.Series) -> str:
+def _series_card(series: V.Series, settings: dict | None = None) -> str:
     counts = series_counts(series)
     total, watched = counts["total"], min(counts["watched"], counts["total"])
     badges = []
@@ -233,7 +236,7 @@ def _series_card(series: V.Series) -> str:
         part = 100 * watched / max(1, total)
         bar = f'<span class="vcard-bar" style="--p:{part:.0f}%" title="Просмотрено {watched} из {total}"></span>'
     return (f'<a class="vcard" href="/videos/s/{series.id}" title="{esc(series.title)}">'
-            f'<span class="vcard-pic"><img src="/videos/cover/{series.id}?v={esc(_stamp(series))}" alt="" '
+            f'<span class="vcard-pic"><img src="/videos/cover/{series.id}?v={esc(_stamp(series, settings))}" alt="" '
             f'loading="lazy" decoding="async">{bar}<span class="vbadges">{"".join(badges)}</span></span>'
             f'<span class="vcard-title">{esc(series.title)}</span>'
             + (f'<span class="vcard-sub">{esc(sub)}</span>' if sub else "") + '</a>')
@@ -313,7 +316,7 @@ def index(req: Request) -> Response:
         if show == "all" and len(found) > len(shown):
             more = f'<a class="vmore" href="{esc(url("/videos", tags=tags, show="series", sort=sort))}">Все {len(found)} →</a>'
         if shown:
-            body = f'<div class="vcards"{rows}>' + "".join(_series_card(s) for s in shown) + "</div>"
+            body = f'<div class="vcards"{rows}>' + "".join(_series_card(s, req.settings) for s in shown) + "</div>"
             if show == "series":
                 body += paginator(min(page, pages), pages, lambda n: url("/videos", tags=tags, show=show, sort=sort, page=n))
         elif every and not items:                         # (v5.44.53) empty because of the mode
@@ -387,10 +390,6 @@ def _waiting(req: Request) -> int:
 
 def _long_section(req: Request, tags: str, order: str, source: str, page: int) -> str:
     limit = data.video_limit(req.settings)
-    if limit <= 0:
-        return ('<section class="vlong"><div class="vhead"><h2>Длинные видео</h2></div><p class="hint">Все видео '
-                'библиотеки остаются в галерее: так выбрано в «<a href="/settings#set-videos">Настройки → '
-                'Видео</a>».</p></section>')
     per_page = long_per_page(req)
     items, total, _files_total = data.search_page(req.settings, tags, section=data.VIDEO_SECTION, source=source,
                                                   order=order, page=page, per_page=per_page)
@@ -406,8 +405,10 @@ def _long_section(req: Request, tags: str, order: str, source: str, page: int) -
                                                                   order=order, source=source, page=n))
     else:
         what = f"по запросу «{esc(tags)}» " if tags else ""
-        grid = (f'<p class="hint">Длинных видео {what}в библиотеке нет. Сюда попадают видео длиннее '
-                f'{esc(_seconds(limit))} — их нет в галерее.</p>')
+        rule = (f'Сюда также попадают видео из галереи длиннее {esc(_seconds(limit))}.' if limit else
+                'Автоматический отбор по длительности выключен в «<a href="/settings#set-videos">Настройки → Видео</a>».')
+        grid = (f'<p class="hint">Длинных видео {what}в библиотеке нет. Здесь появятся отдельные ролики и фильмы '
+                f'из «Скачать → По ссылке». {rule}</p>')
     orders = "".join(f'<a class="{"active" if key == order else ""}" href="{esc(url("/videos", tags=tags, show="long", order=key))}">'
                      f'{esc(label)}</a>' for key, label in data.ORDERS.items())
     return (f'<section class="vlong"><div class="vhead"><h2>Длинные видео библиотеки <span class="muted">{total}</span></h2>'
@@ -509,18 +510,33 @@ def _yummy(req: Request, source: str) -> bool:
 
 def _skips(series: V.Series, episode: V.Episode) -> dict:
     """{"opening": [start, end], "ending": [start, end], "length": seconds} of an episode — the ones known
-    (``core/video_skips``)."""
+    (``core/video_skips``).  (v5.44.225) The episode asked about is the one the person is about to watch: if it has
+    not been looked at, the program looks at it now (``video_skips.opened`` — and at the next two), and "wait" says
+    so: the player's page asks again (``/api/videos/skips/<id>``)."""
     from core import video_skips
+    if not series.single:
+        video_skips.opened(Path(series.path), Path(episode.path))
     try:
         known = video_skips.skips_of(Path(series.path), Path(episode.path))
     except (OSError, ValueError) as exc:
         _LOG.info("skips of %s not read: %s", episode.path, exc)
         return {}
-    out = {k: [round(float(v[0]), 2), round(float(v[1]), 2)] for k in ("opening", "ending")
+    out = {k: [round(float(v[0]), 2), round(float(v[1]), 2)] for k in ("intro", "recap", "opening", "ending")
            if isinstance(v := known.get(k), (list, tuple)) and len(v) == 2 and float(v[1]) > float(v[0])}
     if out and float(known.get("length") or 0) > 0:
         out["length"] = round(float(known["length"]), 1)      # the bar is marked before the episode plays
+    if video_skips.waits_now(series, episode):
+        out["wait"] = True
     return out
+
+
+def episode_skips(req: Request) -> Response:
+    """(v5.44.225) An episode's openings and endings as its player wants them (``_skips``): the series page asks again
+    while they are being looked for ("wait")."""
+    series, episode = _episode(req)
+    if series is None or episode is None or series.single:
+        return Response.json({})
+    return Response.json(_skips(series, episode))
 
 
 def _meta_box(req: Request, series: V.Series) -> str:
@@ -575,35 +591,121 @@ def cover(req: Request) -> Response:
     width, height = COVER.get(req.arg("size", "s"), COVER["s"])
     if series is None:
         return _placeholder("нет", width, height)
+    from core import video_download_covers, video_meta_import
     from webui.pages.media import _MAKING
-    with _MAKING:
-        made = V.poster_picture(series, width, height)
-    if made is None:
+
+    keep = "private, max-age=31536000, immutable" if req.arg("v") == _stamp(series, req.settings) else "no-cache"
+    address = video_download_covers.series_address(series)
+    # The directory can change between library scans, including a cover added by hand.
+    path = Path(series.path)
+    names = V.single_poster_names(path) if series.single else V.series_poster_names(path)
+    anime_site, _alias = video_download_covers.anime_source(address, req.settings)
+    keys = V.memory_keys(series) if anime_site else ()
+    poster = video_download_covers.local_poster(names, series.info, keys, anime=bool(anime_site))
+    if poster != series.poster:
+        keep = "no-cache"
+    if anime_site and not (poster and video_download_covers.manual_poster(Path(poster), series.info, keys)):
+        local = video_download_covers.saved_yummy_poster(Path(poster), series.info, address) if poster else None
+        _anime, official = video_download_covers.anime_picture(address, req.settings, video_download_covers.series_meta(series), local=local)
+        if official:
+            return Response(200, official[0], official[1], {"Cache-Control": keep})
+        if not video_download_covers.missed(address, req.settings):
+            return _pending_anime_cover(req, width, height)
+        # (v5.44.208) YummyAnime had no picture for it (an old folder with no tie to a release): its own poster or a
+        # frame of its first episode below — the placeholder «Обложка» stayed there for good before
+        keep = "no-cache"
+    site = video_download_covers.site_picture(address) if not anime_site else None
+    if poster:
+        path = Path(poster)
+        if site and video_meta_import._ours(path, series.info):
+            local = video_download_covers.local_picture(path)
+            shape = video_meta_import._picture(local[0]) if local else None
+            official_shape = video_meta_import._picture(site[0])
+            if official_shape and (shape is None or (official_shape[0] < official_shape[1] and shape[0] >= shape[1])):
+                return Response(200, site[0], site[1], {"Cache-Control": keep})
+        from core.image_safe import safe_thumbnail_path
+        with _MAKING:
+            made = safe_thumbnail_path(path, width, height)
+        if made and Path(made).is_file():
+            return Response(200, content_type="image/jpeg", file=Path(made), headers={"Cache-Control": keep})
+    if site:
+        return Response(200, site[0], site[1], {"Cache-Control": keep})
+    if anime_site and not video_download_covers.missed(address, req.settings):
+        return _pending_anime_cover(req, width, height)
+    if not series.episodes:
         return _placeholder("нет кадра", width, height)
-    keep = "private, max-age=31536000, immutable" if req.arg("v") else "no-cache"
-    return Response(200, content_type="image/jpeg", file=made, headers={"Cache-Control": keep})
+    first = series.episodes[0]
+    return _frame_or_wait(req, first, V.episode_frame(first, width, height), width, height, keep)
+
+
+
+def yummy_cover(req: Request) -> Response:
+    """Cover for an exact Yummy title whose video files are not in the library."""
+    from core import video_download_covers as C, video_watch
+    from webui import content_mode
+
+    address = C.canonical_address(req.params["alias"])
+    if content_mode.mode() == "sfw":
+        known = video_watch.kept(address)
+        if known is not None and known.hentai:
+            return Response.not_found("Обложки нет")
+    _anime, picture = C.anime_picture(address, req.settings)
+    if picture:
+        keep = "private, max-age=31536000, immutable" if req.arg("v") == f"-yummy2-{C.anime_stamp(address)}" else "no-cache"
+        return Response(200, picture[0], picture[1], {"Cache-Control": keep})
+    return _pending_anime_cover(req, *COVER["l"])
+
+
+FRAME_ASKS = 6                  # a frame still being made is asked again this many times (then «нет кадра»)
+
+
+def _frame_or_wait(req: Request, episode, made, width: int, height: int, keep: str, index: int | None = None,
+                   slides: int | None = None) -> Response:
+    """The frame made, or — (v5.44.211) while it is still being made — «503, ask again in 2 s» (the page shows its
+    grey square meanwhile and asks again, booru.js: :data:`FRAME_ASKS` times, then the placeholder); a slide that
+    cannot be had is not there (never a placeholder: the page passes it over)."""
+    if made is not None:
+        return Response(200, content_type="image/jpeg", file=made, headers={"Cache-Control": keep})
+    from core import video_preview
+    asked = req.arg("try")
+    still = episode is not None and video_preview.making(
+        episode.path, max(32, width), max(32, height), index, V.SLIDES if slides is None else slides)
+    if still and (index is not None or not asked.isdigit() or int(asked) < FRAME_ASKS):
+        return Response(503, "Кадр ещё делается".encode("utf-8"), "text/plain; charset=utf-8",
+                        {"Cache-Control": "no-store", "Retry-After": "2"})
+    if index is not None:
+        response = Response.not_found("Кадра здесь нет")
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    return _placeholder("нет кадра", width, height)
+
+
+def _pending_anime_cover(req: Request, width: int, height: int) -> Response:
+    if req.arg("poll") == "1":
+        return Response(404, headers={"Cache-Control": "no-store"})
+    return _placeholder("Обложка", width, height)
 
 
 def frame(req: Request) -> Response:
-    """The frame of an episode (its poster on the page), or the ``n``-th of its slides (``?n=``)."""
-    _series_of, episode = _episode(req)
+    """The frame of an episode (its poster on the page), or the ``n``-th of its slides (``?n=``), or — (v5.44.230)
+    — the small frame the player's seek line shows under the mouse (``?peek=``: ``V.episode_peek``)."""
     slide = req.arg("n")
-    from webui.pages.media import _MAKING
-    if slide:                       # a slide that cannot be had is not there (never a placeholder): the page skips it
-        if episode is None or not re.fullmatch(r"[0-9]{1,2}", slide) or int(slide) >= V.SLIDES:
+    if slide and (not re.fullmatch(r"[0-9]{1,2}", slide) or int(slide) >= V.SLIDES):
+        return Response.not_found("Такого кадра нет")
+    peek = req.arg("peek")
+    if peek:
+        if not re.fullmatch(r"[0-9]{1,3}", peek) or int(peek) >= V.PEEKS:
             return Response.not_found("Такого кадра нет")
-        with _MAKING:
-            made = V.episode_slide(episode, int(slide), *FRAME)
-        if made is None:
-            return Response.not_found("Кадра здесь нет")
-        return Response(200, content_type="image/jpeg", file=made, headers={"Cache-Control": "private, max-age=3600"})
+        episode = V.LIBRARY.preview_episode(_root(req), req.params["id"])
+        made = V.episode_peek(episode, int(peek)) if episode else None
+        return _frame_or_wait(req, episode, made, *V.PEEK_SIZE, "private, max-age=3600", int(peek), V.PEEKS)
+    episode = V.LIBRARY.preview_episode(_root(req), req.params["id"])
+    if slide:                       # a slide that cannot be had is not there (never a placeholder): the page skips it
+        made = V.episode_slide(episode, int(slide), *FRAME) if episode else None
+        return _frame_or_wait(req, episode, made, *FRAME, "private, max-age=3600", int(slide))
     if episode is None:
         return _placeholder("нет серии", *FRAME)
-    with _MAKING:
-        made = V.episode_frame(episode, *FRAME)
-    if made is None:
-        return _placeholder("нет кадра", *FRAME)
-    return Response(200, content_type="image/jpeg", file=made, headers={"Cache-Control": "private, max-age=3600"})
+    return _frame_or_wait(req, episode, V.episode_frame(episode, *FRAME), *FRAME, "private, max-age=3600")
 
 
 def _top(series: V.Series | None) -> str | None:
@@ -660,7 +762,8 @@ def episode_file(req: Request) -> Response:
     _series_of, episode = _episode(req)
     if episode is None or not Path(episode.path).is_file():
         return Response.not_found("Такой серии нет")
-    ctype = mimetypes.guess_type(episode.name)[0] or "application/octet-stream"
+    ctype = VIDEO_MIME_TYPES.get(Path(episode.name).suffix.lower()) or mimetypes.guess_type(episode.name)[0]
+    ctype = ctype or "application/octet-stream"
     return Response(200, content_type=ctype, file=Path(episode.path), headers={"Cache-Control": "no-cache"})
 
 
@@ -775,6 +878,34 @@ def open_episode(req: Request) -> Response:
     except OSError as exc:
         return Response.json({"ok": False, "error": f"Не открылось: {exc}"}, 500)
     return Response.json({"ok": True})
+
+
+def _render_player_source(frame: str, referer: str, stop=None, *, direct=False):
+    """Read the public media requested by the selected player."""
+    from core.video_embeds import render_play
+    return render_play(frame, referer, stop, direct=direct)
+
+
+def _render_player_buttons(address: str, stop=None) -> list[dict]:
+    """Read episode choices rendered by the supported title page's own server buttons."""
+    from core import site_browser
+    from webui import service
+    if service.bridge() is None:
+        return []
+    stopped = stop or (lambda: False)
+    expires = time.monotonic() + 35.0
+
+    def finished():
+        return stopped() or time.monotonic() >= expires
+
+    box: dict = {}
+    try:
+        with site_browser.page_turn(finished):
+            state = service.call_window("video_player_buttons", {"url": address, "box": box, "stopped": finished},
+                                        wait=2.0, finish_wait=22.0)
+    except site_browser.BrowserCancelled:
+        return []
+    return box.get("buttons", []) if state == "done" else []
 
 
 def _window_fetch():

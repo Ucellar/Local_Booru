@@ -19,7 +19,9 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
 
+import os
 import requests
+from requests_toolbelt.multipart.encoder import MultipartEncoder
 
 from core import site_agent
 from core.http_identity import IdentitySession, sanitize_http_error
@@ -132,6 +134,36 @@ def _gate_for(host: str, settings: dict) -> _HostGate | None:
         return gate
 
 
+class _StreamingUpload:
+    """A seekable multipart body. Requests rewinds it for a 307/308 redirect."""
+    def __init__(self, file, fields):
+        self.file = file
+        self.fields = fields
+        self.encoder = MultipartEncoder(fields)
+        self.boundary = self.encoder.boundary_value
+        self.content_type = self.encoder.content_type
+        self.len = self.encoder.len
+        self.position = 0
+
+    def __iter__(self):
+        return iter(lambda: self.read(65536), b"")
+
+    def read(self, size=-1):
+        data = self.encoder.read(size)
+        self.position += len(data)
+        return data
+
+    def tell(self):
+        return self.position
+
+    def seek(self, offset):
+        if offset != 0:
+            raise OSError("Only rewinding an upload is supported")
+        self.file.seek(0)
+        self.encoder = MultipartEncoder(self.fields, boundary=self.boundary)
+        self.position = 0
+
+
 class HttpClient:
     def __init__(self, settings: dict, *, log: Callable[[str], None] | None = None,
                  cancel_check: Callable[[], bool] | None = None,
@@ -171,7 +203,9 @@ class HttpClient:
             wanted = tuple(self._cookie_round.get(source, 0) for source in cookie_dependency_hosts(host))
         sess, loaded = cache.get(host, (None, ()))
         if sess is None:
+            from core.booru_route import install
             sess = IdentitySession()
+            install(sess, self.settings)
             sess.headers.update({
                 "User-Agent": BROWSER_UA,
                 "Accept": "application/json,text/html,*/*",
@@ -326,6 +360,14 @@ class HttpClient:
         except OSError as exc:
             raise UploadUnavailable(exc) from exc
         with fh:
+            if os.fstat(fh.fileno()).st_size > 1024 * 1024:
+                fields = list(requests.utils.to_key_val_list(data or {}) or [])
+                fields.append((field, (p.name, fh)))
+                body = _StreamingUpload(fh, fields)
+                return self.request(
+                    "POST", url, data=body, params=params,
+                    headers={**(headers or {}), "Content-Type": body.content_type},
+                    auth=auth, timeout=timeout or (10.0, max(60.0, self.timeout[1])), attempts=1)
             return self.request(
                 "POST", url, files={field: (p.name, fh)}, data=data, params=params,
                 headers=headers, auth=auth, timeout=timeout or (10.0, max(60.0, self.timeout[1])),
@@ -334,6 +376,9 @@ class HttpClient:
 
     def get_bytes(self, url: str, *, max_bytes: int = 8 * 1024 * 1024, headers=None) -> bytes:
         """Download a small media file (previews for visual checks)."""
+        return b"".join(self.media_chunks(url, max_bytes=max_bytes, headers=headers))
+
+    def media_chunks(self, url: str, *, max_bytes: int, headers=None):
         response = self.get(url, stream=True, headers=headers or {"Accept": "image/*,*/*"}, attempts=2)
         try:
             status = response.status_code
@@ -343,15 +388,14 @@ class HttpClient:
             ctype = str(response.headers.get("content-type", "")).lower()
             if "text/html" in ctype:
                 raise HttpFailure(host_of(url), "HTML instead of media", status=status, transient=False)
-            chunks, size = [], 0
+            size = 0
             for chunk in response.iter_content(64 * 1024):
                 if not chunk:
                     continue
                 size += len(chunk)
                 if size > max_bytes:
                     raise HttpFailure(host_of(url), "media too large for a preview", transient=False)
-                chunks.append(chunk)
-            return b"".join(chunks)
+                yield chunk
         finally:
             response.close()
 

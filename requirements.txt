@@ -2,6 +2,7 @@ PySide6
 Pillow
 imagehash
 requests
+requests-toolbelt
 beautifulsoup4
 opencv-python
 PySide6-Addons
@@ -15,9 +16,12 @@ watchdog
 
 # the voice-overs of an episode in one MKV (core/video_merge): FFmpeg inside
 av
+# HLS with ordinary identity AES-128 keys advertised in its playlist
+cryptography
 
 # Брак, «фото или рисунок» (core/visual_models.py): small models on the processor
 onnxruntime
 
 # «Телефон» through the owner's own server (core/phone_relay.py): SSH
 paramiko
+playwright==1.63.0

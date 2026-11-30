@@ -617,10 +617,17 @@ class Library:
     """The scanned manhwa folder (the manga library's rules: the first request scans and waits; later, when the scan
     is older than ``ttl``, pages get the kept list at once while a thread scans again)."""
 
+    KEPT = "manhwa"                   # (v5.44.228) its name in ``core/library_cache``
+
     def __init__(self, ttl: float = 60.0):
         self.ttl = ttl
         self._lock = threading.Lock()
         self._scan_lock = threading.Lock()
+        self._kept_lock = threading.Lock()
+        self._kept_tried: set = set()    # (v5.44.228) the folders whose kept list was asked for in this run
+        self._no_kept = False            # the folder was changed by the program: only a real reading from now on
+        self.last_read = 0.0             # seconds the last reading of the folder took
+        self.from_kept = False           # what it has is the list kept from the last run: the folder is being read
         self._root = ""
         self._at = 0.0
         self._rescanning = False
@@ -634,13 +641,48 @@ class Library:
         with self._lock:
             self._root, self._at, self._items, self._titles, self._chapters = key, time.time(), items, titles, chapters
 
+    def _read(self, key: str) -> None:
+        """The folder read now, and what it holds kept for the next start (``core/library_cache``)."""
+        began = time.monotonic()
+        items = scan(key)
+        self._store(key, items)
+        if key:
+            from core import library_cache
+            library_cache.save(self.KEPT, key, items)
+        self.last_read = time.monotonic() - began
+        self.from_kept = False
+        if self.last_read >= 1.0:             # (said when it is worth a line: the folder is read again every minute)
+            _LOG.info("the folder of manhwa read: %d title(s) in %.1f s", len(items), self.last_read)
+
     def _rescan(self, key: str) -> None:
         try:
             with self._scan_lock:
-                self._store(key, scan(key))
+                self._read(key)
         finally:
             with self._lock:
                 self._rescanning = False
+
+    def _from_kept(self, key: str) -> bool:
+        """(v5.44.228) The first request of a run: the folder as the program read it last time — at once —, while a
+        thread reads it again (the owner's «Манга» waited 40 seconds for the folder at every start).  False — nothing
+        kept for this folder: it is read now."""
+        with self._kept_lock:                 # one asks the kept list; the others wait for that, not for the folder
+            with self._lock:
+                if key == self._root and self._at > 0:
+                    return True
+                if not key or key in self._kept_tried or self._no_kept:
+                    return False
+                self._kept_tried.add(key)
+            from core import library_cache
+            items = library_cache.load(self.KEPT, key)
+            if items is None:
+                return False
+            self._store(key, items)
+            self.from_kept = True
+            with self._lock:
+                self._rescanning = True
+            threading.Thread(target=self._rescan, args=(key,), name="manhwa-rescan", daemon=True).start()
+            return True
 
     def items(self, root, *, refresh: bool = False) -> list[Title]:
         key = str(root or "")
@@ -651,17 +693,21 @@ class Library:
                     self._rescanning = True
                     threading.Thread(target=self._rescan, args=(key,), name="manhwa-rescan", daemon=True).start()
                 return self._items
-        with self._scan_lock:
+        if not refresh and self._from_kept(key):
+            with self._lock:
+                return self._items
+        with self._scan_lock:                 # one scan at a time; the others wait for its result
             with self._lock:
                 if key == self._root and self._at > 0 and not refresh:
                     return self._items
-            self._store(key, scan(key))
+            self._read(key)
         with self._lock:
             return self._items
 
     def invalidate(self) -> None:
         with self._lock:
             self._at = 0.0
+            self._no_kept = True
 
     def get(self, root, title_id: str) -> Title | None:
         self.items(root)
@@ -742,11 +788,16 @@ class Progress:
             entry["last"] = str(chapter_id)
             entry["at"] = int(time.time())
             entry.setdefault("pos", {})[str(chapter_id)] = [max(0, int(page)), round(min(1.0, max(0.0, float(part))), 4)]
+            fresh = False
             if done:
                 read = entry.setdefault("read", [])
                 if str(chapter_id) not in read:
                     read.append(str(chapter_id))
+                    fresh = True
             self._save()
+        if fresh:                                    # (v5.44.231) «Статистика»: a chapter read to its end, by days
+            from core import activity
+            activity.read("manga" if "manga" in self._name else "manhwa", str(title_id))
 
     def set_read(self, title_id: str, chapter_id: str, read: bool) -> None:
         with self._lock:

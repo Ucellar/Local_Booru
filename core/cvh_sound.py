@@ -6,6 +6,12 @@ sample: its size, its place, its time) is at the very start, so the sound's samp
 an episode of «Фрирен» in 480p is 223 MB, its sound 25.6 MB (128 kbit/s; 360p and lower have a poorer sound).  The
 sound is spread over the file in 7480 small pieces (one every 0.2 s between the picture's) and CVH's hosts answer one
 range a request — so they are asked 8 at a time (the owner's computer, 03.11.2026: 82 s for an episode, none refused).
+(v5.44.215) 32 at a time: each piece is a request of ~0.3 s that sends 4 KB, so the sound of an episode is the time of
+its requests, not of its bytes (the virtual machine, 25.11.2026: 6191 pieces — 3:58 at 8, a fifth of them 42.6 s at 8,
+22.2 s at 16, 13.5 s at 32, the same 4.6 MB each time); the episode's next files waited behind it («очередь не
+продвигается как скачалось»).  The two episodes going at once share the 32 (``_AT_ONCE``); one pool and its connections
+serve every batch of a file (``Pool``).  Joined into larger ranges the pieces came as fast but brought the picture
+between them too (7 times the bytes) — the saving asked for would be gone.
 
 The fitting onto the picture needs the voice-over's frames: its key frames (one every ~3 s) are taken from CVH's
 smallest quality (144p: 2.8 MB) — every key frame is matched to the exact frame of the picture's file, so the shift is
@@ -30,7 +36,8 @@ from pathlib import Path
 from core import download_telemetry
 
 _LOG = logging.getLogger("local_booru.video")
-WORKERS = 8                    # ranges asked at once (CVH's hosts answer one range a request)
+WORKERS = 32                   # ranges asked at once (CVH's hosts answer one range a request)
+_AT_ONCE = threading.BoundedSemaphore(WORKERS)     # every sound going (two episodes at once) together: so many
 HEAD = 64 * 1024               # the first bytes read: the top boxes, the size of ``moov``
 MOOV_MAX = 40 * 1024 * 1024    # a table larger than this is not a CVH file's
 TRIES = 3
@@ -40,6 +47,13 @@ NOTE = ".part.cvhs"            # beside the «.part»: which file it is of and h
 
 class SoundError(Exception):
     """The sound alone cannot be had (the file is not one of these MP4s, CVH does not answer…) — the whole file then."""
+
+
+class _RangeUnsupported(SoundError):
+    """The source ignored a nonzero byte offset. Retrying that request cannot extract the track."""
+
+    def __init__(self):
+        super().__init__("CVH вернул весь файл вместо запрошенной части")
 
 
 @dataclass
@@ -252,50 +266,113 @@ def _top(data: bytes):
 def _range(session, url: str, start: int, length: int, *, upto: bool = False) -> bytes:
     """``length`` bytes from ``start`` (a 206 answer of exactly them, or SoundError); ``upto`` — at most them (the
     first bytes of a file that may be shorter)."""
-    answer = session.get(url, headers={"Range": f"bytes={start}-{start + length - 1}"}, timeout=(10, 30))
-    if not (answer.status_code == 206 or (answer.status_code == 200 and start == 0)):
-        raise SoundError(f"CVH ответил {answer.status_code}")
-    data = answer.content
-    download_telemetry.record(net=len(data))
-    if answer.status_code == 200:
-        data = data[:length]
+    if length == 0:
+        return b""
+    with session.get(url, headers={"Range": f"bytes={start}-{start + length - 1}"},
+                     timeout=(10, 30), stream=True) as answer:
+        if answer.status_code == 200 and start:
+            raise _RangeUnsupported()
+        if answer.status_code not in (200, 206):
+            raise SoundError(f"CVH ответил {answer.status_code}")
+        data = bytearray()
+        for chunk in answer.iter_content(min(32 * 1024, length)):
+            download_telemetry.record(net=len(chunk))
+            data.extend(chunk)
+            if answer.status_code == 200 and len(data) >= length:
+                del data[length:]
+                break
+            if len(data) > length:
+                break
     if len(data) != length and not (upto and 0 < len(data) < length):
         raise SoundError(f"CVH прислал {len(data)} байт из {length}")
-    return data
+    return bytes(data)
 
 
 # ── the pieces ────────────────────────────────────────────────────────────────────────
-def fetch(new_session, url: str, places: list, *, stop=None, progress=None, workers: int = WORKERS) -> list:
-    """The bytes of ``places`` [(offset, size, …)] — asked ``workers`` at a time, each tried ``TRIES`` times;
-    SoundError when one does not come (or the stop is asked)."""
+class Pool:
+    """(v5.44.215) The threads that ask a file's pieces and their sessions — one for the whole file (its batches and
+    its key frames), so the connections stay open from batch to batch; ``close`` lets them go."""
+
+    def __init__(self, new_session, size: int = WORKERS):
+        self.new_session = new_session
+        self.size = max(1, int(size))
+        self.executor = ThreadPoolExecutor(self.size, thread_name_prefix="cvh-sound")
+        self._local = threading.local()
+        self._sessions: list = []
+        self._lock = threading.Lock()
+
+    def session(self):
+        held = getattr(self._local, "session", None)
+        if held is None:
+            held = self._local.session = self.new_session()
+            with self._lock:
+                self._sessions.append(held)
+        return held
+
+    def close(self) -> None:
+        self.executor.shutdown(wait=True, cancel_futures=True)
+        with self._lock:
+            sessions, self._sessions = self._sessions, []
+        for held in sessions:
+            closing = getattr(held, "close", None)
+            if callable(closing):
+                try:
+                    closing()
+                except OSError as exc:
+                    _LOG.info("a session of CVH's pieces not closed: %s", exc)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+def fetch(new_session, url: str, places: list, *, stop=None, progress=None, workers: int = WORKERS,
+          pool: Pool | None = None) -> list:
+    """The bytes of ``places`` [(offset, size, …)] — asked ``workers`` at a time (``pool``'s threads when given; with
+    every other sound going, at most ``WORKERS`` together), each tried ``TRIES`` times; SoundError when one does not
+    come (or the stop is asked)."""
+    if pool is None:
+        with Pool(new_session, workers) as own:
+            return fetch(new_session, url, places, stop=stop, progress=progress, pool=own)
     import requests
-    local = threading.local()
     done = [0]
+    range_refused = threading.Event()
     lock = threading.Lock()
 
     def one(place):
+        if range_refused.is_set():
+            raise _RangeUnsupported()
         if stop is not None and stop():
             raise SoundError("остановлено")
-        if not hasattr(local, "session"):
-            local.session = new_session()
+        session = pool.session()
         why = ""
         for attempt in range(TRIES):
             try:
-                data = _range(local.session, url, place[0], place[1])
+                with _AT_ONCE:
+                    data = _range(session, url, place[0], place[1])
                 with lock:
                     done[0] += len(data)
                     if progress is not None:
                         progress(done[0])
                 return data
+            except _RangeUnsupported:
+                range_refused.set()
+                raise
             except (SoundError, requests.RequestException) as exc:
                 why = str(exc)
-                time.sleep(0.5 * (attempt + 1))
+                if attempt + 1 < TRIES:
+                    range_refused.wait(0.5 * (attempt + 1))
+                if range_refused.is_set():
+                    raise _RangeUnsupported()
+                if stop is not None and stop():
+                    raise SoundError("остановлено")
         raise SoundError(f"кусок файла CVH не пришёл: {why[:160]}")
     def in_context(context, place):
         return context.run(one, place)
 
-    with ThreadPoolExecutor(max(1, workers)) as pool:
-        return list(pool.map(in_context, (copy_context() for _ in places), places))
+    return list(pool.executor.map(in_context, (copy_context() for _ in places), places))
 
 
 def adts_frames(frames: list, config: bytes) -> bytes:
@@ -319,7 +396,7 @@ def adts_frames(frames: list, config: bytes) -> bytes:
 
 
 # ── the key frames' prints ────────────────────────────────────────────────────────────
-def key_prints(new_session, url: str, table: TrackTable, *, shift: float, stop=None):
+def key_prints(new_session, url: str, table: TrackTable, *, shift: float, stop=None, pool: Pool | None = None):
     """``video_merge.Prints`` of the picture's key frames (from the smallest quality), on the sound's clock
     (``shift`` — seconds the sound's ADTS begins after the MP4's time 0)."""
     import av
@@ -336,18 +413,19 @@ def key_prints(new_session, url: str, table: TrackTable, *, shift: float, stop=N
             offset_of[n] = at
             at += table.sizes[n]
         sample += count
-    data = fetch(new_session, url, [(offset_of[k], table.sizes[k]) for k in keys], stop=stop)
+    data = fetch(new_session, url, [(offset_of[k], table.sizes[k]) for k in keys], stop=stop, pool=pool)
     times = table.times()
     codec = av.CodecContext.create("h264", "r")
     codec.extradata = table.config
     out_times, bits, width, height = [], [], 0, 0
+    scaler = av.video.reformatter.VideoReformatter()
 
     def took(frames):
         nonlocal width, height
         for frame in frames:                    # a frame comes out later than its packet (the decoder's delay of
             if frame.pts is None or not 0 <= frame.pts < len(times):   # B-frames): its sample is its pts
                 continue
-            grey = thumb(frame)
+            grey = thumb(frame, scaler)
             bits.append(np.packbits((grey[:, 1:] > grey[:, :-1]).ravel()))
             out_times.append(times[frame.pts] + shift)
             width, height = frame.width, frame.height
@@ -407,13 +485,13 @@ def download(new_session, sound_url: str, keys_url: str, target: Path, *, folder
         if meter is not None:
             meter(had + bytes_now, total, (bytes_now) / max(0.001, time.monotonic() - started))
     sizes = sound.sizes
-    with open(part, "ab") as fh:
+    with Pool(new_session) as pool, open(part, "ab") as fh:
         for at in range(done, len(places), batch):
             if stop():
                 return "stopped"
             chunk = places[at:at + batch]
             try:
-                pieces = fetch(new_session, sound_url, chunk, stop=stop,
+                pieces = fetch(new_session, sound_url, chunk, stop=stop, pool=pool,
                                progress=lambda b, base=sum(p[1] for p in places[done:at]): progress(base + b))
             except SoundError:
                 if stop():
@@ -429,9 +507,9 @@ def download(new_session, sound_url: str, keys_url: str, target: Path, *, folder
             fh.flush()
             note.write_text(json.dumps({"source": source, "pieces": at + len(chunk), "bytes": fh.tell()}),
                             encoding="utf-8")
-    shift = sound.begins / sound.scale          # the sound's ADTS begins at its first sample: MP4 time −shift
-    keys_table = tables(session, keys_url)["vide"] if keys_url != sound_url else source_tables["vide"]
-    prints = key_prints(new_session, keys_url, keys_table, shift=shift, stop=stop)
+        shift = sound.begins / sound.scale      # the sound's ADTS begins at its first sample: MP4 time −shift
+        keys_table = tables(session, keys_url)["vide"] if keys_url != sound_url else source_tables["vide"]
+        prints = key_prints(new_session, keys_url, keys_table, shift=shift, stop=stop, pool=pool)
     part.replace(target)
     note.unlink(missing_ok=True)
     video_merge.keep(video_merge._prints_place(folder, target), target, prints, keys=True)

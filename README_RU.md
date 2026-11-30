@@ -8,6 +8,8 @@ Windows: сама находит теги к файлам, ведёт галер
 
 **[Скачать последнюю версию](https://github.com/Ucellar/Local_Booru/releases/latest)**
 
+Для публичных видеоплееров с JavaScript программа может открыть установленный Microsoft Edge или Google Chrome в фоновом временном профиле. В сборке Windows уже есть Playwright, а при запуске из исходников он устанавливается из requirements.lock.txt.
+
 <img src="screenshots/gallery.png" width="720" alt="Галерея">
 
 ## Что умеет

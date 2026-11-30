@@ -71,6 +71,12 @@ def _camoufox_for(url: str) -> bool:
     return site_of(urlparse(url).hostname or "") not in _QT_SITES
 
 
+def use_window_for(hosts) -> None:
+    """(v5.44.204) The person passed these sites' check in the program's window (the grabber's site page): their pages
+    and pictures are asked by the window's browser from now on, not by the browser without a window."""
+    _QT_SITES.update(site_of(host) for host in hosts if host)
+
+
 @contextmanager
 def page_turn(stop_check=None):
     """One full browser page in the program; waiting tasks can leave when stopped or past their deadline."""
@@ -243,16 +249,19 @@ def verify_site(site: str) -> bool:
         _MANUAL_CHECK.release()
 
 
-def fetch_bytes(url: str, referer: str = "", limit: int = 0) -> tuple:
+def fetch_bytes(url: str, referer: str = "", limit: int = 0, *, headers: dict | None = None) -> tuple:
     """(v5.44.132) The answer to the window's browser's own request of ``url`` — ``fetch`` in a page of the site's
     origin, with the browser's cookies and its connection (``ui/page_fetch.BytesFetch``): (status, bytes, type).  For a
     site whose check for browsers lets in nothing but the browser itself — the program's own requests refused even with
     the browser's pass and its User-Agent (Nude-Moon behind Cloudflare, measured from the owner's computer 8.11.2026):
-    its pictures (and pages) are asked by the browser.  :class:`BrowserError` with words."""
+    its pictures (and pages) are asked by the browser.  :class:`BrowserError` with words.
+
+    (v5.44.210) ``headers`` — ``Authorization`` / ``Accept`` for the request (the grabber's search page with the site's
+    API key): asked by the program window's browser only, where the person passed the site's check."""
     if BYTES is not None:
-        return BYTES(url, referer)
+        return BYTES(url, referer, headers=headers) if headers else BYTES(url, referer)
     from core import site_camoufox
-    if _camoufox_for(referer or url):
+    if not headers and _camoufox_for(referer or url):
         try:
             return site_camoufox.fetch_bytes(url, referer, limit)
         except site_camoufox.Unavailable:
@@ -263,8 +272,8 @@ def fetch_bytes(url: str, referer: str = "", limit: int = 0) -> tuple:
     if service.bridge() is None:
         raise BrowserError("окна программы нет — её браузер не открыть")
     box: dict = {}
-    state = service.call_window("fetch_bytes", {"url": url, "referer": referer, "limit": int(limit or 0), "box": box},
-                                wait=WAIT, finish_wait=BYTES_WAIT)
+    state = service.call_window("fetch_bytes", {"url": url, "referer": referer, "limit": int(limit or 0), "box": box,
+                                                "headers": dict(headers or {})}, wait=WAIT, finish_wait=BYTES_WAIT)
     if state != "done":
         raise BrowserError("окно программы не спросило сайт" + (" (не дождались)" if state == "late" else ""))
     if box.get("error"):

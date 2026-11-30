@@ -210,10 +210,12 @@ class _Series:
     AniLibria's on AniLiberty (when YummyAnime names its release and AniLiberty is on), Hentasis' page's."""
 
     def __init__(self, req: Request, ref):
-        from core import video_watch as W
+        from core import video_download_covers as C, video_watch as W
         self.req, self.ref = req, ref
         series = ref.series
         self.series = series
+        self.cover_address = C.series_address(series) if series is not None else ref.url
+        self.anime = C.anime_source(self.cover_address, req.settings)[0]
         self.title = None
         if ref.url:
             self.title = W.kept(ref.url)
@@ -239,7 +241,8 @@ class _Series:
         from core import video_watch as W
         title = self.title
         if title is None:
-            return []
+            return ([{"site": "yummy", "label": "YummyAnime", "url": "", "page": self.cover_address,
+                      "key": "yummy-art", "yummy_cached": True}] if self.anime else [])
         out = []
         if title.page:
             picture = W._page_poster(title.meta, title.address)
@@ -252,6 +255,9 @@ class _Series:
         picture = Y.absolute(poster.get("fullsize") or poster.get("big") or poster.get("medium") or "")
         if picture:
             out.append({"site": "yummy", "label": title.site, "url": picture, "page": title.address})
+        elif self.anime:
+            out.append({"site": "yummy", "label": "YummyAnime", "url": "", "page": self.cover_address,
+                        "key": "yummy-art", "yummy_cached": True})
         from core import video_sources
         remote = title.anime.get("remote_ids") if isinstance(title.anime.get("remote_ids"), dict) else {}
         alias = str(remote.get("anilibria_alias") or "").strip()
@@ -262,7 +268,7 @@ class _Series:
 
     def options(self) -> list:
         from core import title_covers as TC
-        options = [dict(c, kind="site", k="s-" + _key(c.get("url") or c.get("alias") or "")) for c in self._sites()]
+        options = [dict(c, kind="site", k="s-" + _key(c.get("url") or c.get("alias") or c.get("key") or "")) for c in self._sites()]
         record = TC.chosen(self.ids)
         now = None
 
@@ -271,20 +277,32 @@ class _Series:
                         None) or next((o for o in options if o["site"] == entry.get("site")), None)
         series = self.series
         if series is not None:
-            shown = Path(series.poster) if series.poster else None
+            from core import video_download_covers as C, video_library as V
+
+            poster = series.poster
+            if self.anime:
+                path = Path(series.path)
+                names = V.single_poster_names(path) if series.single else V.series_poster_names(path)
+                poster = C.local_poster(names, series.info, self.ids, anime=True)
+            shown = Path(poster) if poster else None
             digest = TC._md5_file(shown) if shown is not None else ""
             if shown is not None and record and record.get("md5") == digest and record.get("how") == "site":
                 now = site_of(record)
             info = series.info if isinstance(series.info, dict) else {}
-            if now is None and shown is not None and info.get("poster_md5") == digest and info.get("poster_from"):
+            automatic = False
+            if not self.anime and now is None and shown is not None and info.get("poster_md5") == digest and info.get("poster_from"):
                 now = next((o for o in options if o.get("url") == info.get("poster_from")), None)   # the description's
+            if now is None and self.anime:
+                if shown is None or not C.manual_poster(shown, info, self.ids):
+                    now = next((o for o in options if o.get("site") == "yummy"), None)
+                    automatic = now is not None
             if now is None and shown is not None:
                 mine = bool(record and record.get("how") == "own" and record.get("md5") == digest)
                 now = {"kind": "folder", "label": "Своя" if mine else "В папке", "path": str(shown),
                        "k": "f-" + _key(f"{shown}:{digest}"), "file": shown.name}
                 options.insert(0, now)
             if now is not None:
-                now["note"] = f"сейчас · {shown.name}" if shown is not None else "сейчас"
+                now["note"] = f"сейчас · {shown.name}" if shown is not None and not automatic else "сейчас"
         else:
             if record and record.get("how") == "own":
                 now = {"kind": "own", "label": "Своя", "file": record.get("file") or "",
@@ -296,6 +314,8 @@ class _Series:
                 now = next((o for o in options if o["kind"] == "site"), None)
             if now is not None:
                 now["note"] = "сейчас"
+        if self.anime == "local" and now and now.get("yummy_cached") and not C.anime_stamp(self.cover_address):
+            now["note"] = "Если обложка не появилась, укажите страницу нужного сезона в «Описание с сайта»."
         for option in options:
             option["now"] = option is now
         return options
@@ -315,6 +335,13 @@ class _Series:
         if option["kind"] == "own":
             data = TC.own_bytes(option.get("file") or "")
             return (data, TC.content_type(TC.picture_ext(data))) if data else None
+        if option.get("yummy_cached"):
+            from core import video_download_covers as C
+
+            meta = C.series_meta(self.series) if self.series is not None else {}
+            poster = self.series.poster if self.series is not None else ""
+            local = C.saved_yummy_poster(Path(poster), meta, self.cover_address) if poster else None
+            return C.anime_picture(self.cover_address, self.req.settings, meta, local=local)[1]
         url = option.get("url") or ""
         if not url and option.get("alias"):
             url = _aniliberty_poster(option["alias"], option.get("page") or "")
@@ -387,10 +414,7 @@ def _poster_now(folder: Path, stem: str) -> "tuple | None":
 
 
 def _poster_kept(info_file: Path, before, written: Path) -> None:
-    """«Описание с сайта» (every «Скачать» of the series asks it) writes over the poster its import wrote —
-    ``video_meta_import._ours``: by its name, and by its bytes when they were noted; an ``info.json`` of before has no
-    bytes noted.  A poster chosen here under the name of the import's would be written over then — the bytes of the
-    import's one (beside now) are noted: the chosen one is the person's own, the next «Скачать» keeps it."""
+    """Record the digest of a legacy import before its poster is replaced through the cover menu."""
     if before is None or not before[1] or written.name != before[0]:
         return
     import json
@@ -574,6 +598,15 @@ def _video_ended(task) -> None:
     choice = TC.chosen([key]) if key else None
     if choice is None or choice.get("folder") or choice.get("how") not in ("site", "own"):
         return
+    from core import video_meta_import as I
+    local = I.preferred_poster(V.series_poster_names(folder), info)
+    if local:
+        path = Path(local)
+        # This is an explicit choice made before the folder existed. Older imports
+        # recorded only the filename; the previous file will be kept beside it.
+        legacy_import = path.name == info.get("poster_file") and not info.get("poster_md5")
+        if not legacy_import and not I._ours(path, info):
+            return
     got = TC.picture_of(choice)
     if got is None:
         return

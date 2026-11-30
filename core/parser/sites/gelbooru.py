@@ -8,6 +8,7 @@ rule34.xxx sends the category of every tag with the post itself when asked
 from __future__ import annotations
 
 import re
+from urllib.parse import urlencode
 
 from core.parser.http import HttpFailure
 from core.parser.models import Post
@@ -177,6 +178,18 @@ class GelbooruSite(Site):
 
     can_search_tags = True
 
+    login_path = "/index.php?page=account&s=login&code=00"
+
+    def browser_page_path(self, query: str) -> str:
+        return "/index.php?" + urlencode({"page": "post", "s": "list", "tags": query})
+
+    def browser_search_path(self, query: str, page: int, limit: int) -> str | None:
+        if self.is_rule34:                    # its API is another host (api.rule34.xxx), not the site's pages
+            return None
+        return "/index.php?" + urlencode({"page": "dapi", "s": "post", "q": "index", "json": "1", "tags": query,
+                                          "limit": max(1, min(self.tag_page_max, int(limit))), "pid": int(page),
+                                          **self._auth_params()})
+
     def search_tags(self, query: str, page: int = 0, limit: int = 40) -> list:
         # Categories of a whole page would cost tag-API requests: the grabber asks for them when
         # a post is opened (categorize).
@@ -252,7 +265,7 @@ class GelbooruSite(Site):
     def _known_categories(self, tags: list) -> dict:
         ctx = self.ctx
         with ctx.tag_categories_lock:
-            memo = ctx.tag_categories.setdefault(self.host, {})
+            memo = ctx.tag_categories[self.host]
             known = {t: memo[t] for t in tags if t in memo}
         rest = [t for t in tags if t not in known]
         if rest:
@@ -306,7 +319,7 @@ class GelbooruSite(Site):
 
     def _store_categories(self, mapping: dict, method: str = "dapi_tag_api") -> None:
         with self.ctx.tag_categories_lock:
-            memo = self.ctx.tag_categories.setdefault(self.host, {})
+            memo = self.ctx.tag_categories[self.host]
             if method == "post_tag_info" and all(memo.get(k) == v for k, v in mapping.items()):
                 return                          # every post brings its categories: write only what is new
             memo.update(mapping)

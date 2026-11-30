@@ -31,7 +31,7 @@ from pathlib import Path
 from core.external_browser import is_web_url
 from webui import data
 from webui.html import CATEGORY_ORDER, CATEGORY_TITLES, esc, human_size, url
-from webui.pages import gallery, phone
+from webui.pages import gallery, phone, post_sets
 from webui.server import Request, Response
 
 _LOG = logging.getLogger("local_booru.webui")
@@ -83,10 +83,13 @@ def _tile(item: dict, ctx: dict, index: int, why: str = "") -> str:
         badge, what = "", "Картинка"
     star = (phone.svg(phone.STAR, size=18, width=1.2, cls="m-star", fill="currentColor", label="В избранном")
             if item.get("favorite") else "")
-    corner = f'<span class="m-why">{esc(why)}</span>' if why else ""
-    kind = "m-badge m-badge-top" if why and badge else "m-badge"
+    title = item.get("video_download_title") or ""
+    label = " — ".join(filter(None, (what, title, why)))
+    caption = why or title
+    corner = f'<span class="{"m-why" if why else "m-caption"}">{esc(caption)}</span>' if caption else ""
+    kind = "m-badge m-badge-top" if caption and badge else "m-badge"
     return (f'<a class="m-tile" id="i{index}" href="{esc(href)}" data-index="{index}" data-id="{image_id}" '
-            f'aria-label="{esc(what + (" — " + why if why else ""))}">'
+            f'aria-label="{esc(label)}">'
             f'<img src="{esc(data.media_url("thumb", item))}" alt="" loading="lazy" decoding="async">'
             + (f'<span class="{kind}">{esc(badge)}</span>' if badge else "") + f"{corner}{star}</a>")
 
@@ -279,6 +282,8 @@ def _added(stamp) -> str:
 
 def _meta_line(item: dict) -> str:
     parts = []
+    if item.get("video_download_title"):
+        parts.append(item["video_download_title"])
     if item.get("width") and item.get("height"):
         parts.append(f'{int(item["width"])} × {int(item["height"])}')
     ext = Path(str(item.get("path") or "")).suffix.lstrip(".").upper()
@@ -471,8 +476,9 @@ def post(req: Request) -> Response:
                        f'<span>На телефон</span></a>')
     actions.append(_trash_act(item))                 # (v5.44.118) «В корзину» / «Вернуть»
     strip = _set_strip(req, ctx, members, image_id, index) if len(members) >= 2 else ""
+    remote = post_sets.phone_box(req, image_id, ctx, index)
     sheet = (f'<section class="m-sheet" aria-label="О файле"><span class="m-handle" aria-hidden="true"></span>'
-             f'<div class="m-acts" style="--acts:{len(actions)}">{"".join(actions)}</div>{strip}'
+             f'<div class="m-acts" style="--acts:{len(actions)}">{"".join(actions)}</div>{strip}{remote}'
              f'{_rating(item)}{_why_box(req, item)}'
              f'<p class="m-meta">{esc(_meta_line(item))}</p>{_tags_html(item, ctx)}{_sources_html(item)}</section>')
     prefetch = ""
@@ -481,5 +487,7 @@ def post(req: Request) -> Response:
         kind = "media" if Path(str(following.get("path") or "")).suffix.lower() in ORIGINAL_SHOWN else "poster"
         prefetch = f'<link rel="prefetch" href="{esc(data.media_url(kind, following))}">'
     what = "Видео" if _is_video(item) else "Картинка"
-    return phone.page(what, prefetch + stage + sheet, back=back, heading=position or what, tabs=False,
-                      kind="m-viewer", **ASSETS)
+    title = item.get("video_download_title") or what
+    assets = {**ASSETS, "scripts": (*ASSETS["scripts"], "post_sets")} if remote else ASSETS
+    return phone.page(title, prefetch + stage + sheet, back=back, heading=position or what, tabs=False,
+                      kind="m-viewer", **assets)

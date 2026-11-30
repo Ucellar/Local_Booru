@@ -8,10 +8,12 @@ def _rss_psutil():
     try:
         import psutil  # type: ignore
         proc = psutil.Process(os.getpid())
-        rss = int(proc.memory_info().rss)
+        info = proc.memory_info()
+        rss = int(info.rss)
         vm = psutil.virtual_memory()
         return {
             "rss_bytes": rss,
+            "private_bytes": int(getattr(info, "private", 0) or 0),
             "available_bytes": int(getattr(vm, "available", 0) or 0),
             "total_bytes": int(getattr(vm, "total", 0) or 0),
             "memory_load_percent": float(getattr(vm, "percent", 0.0) or 0.0),
@@ -57,8 +59,12 @@ def _rss_windows_ctypes():
 
         counters = PROCESS_MEMORY_COUNTERS_EX()
         counters.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS_EX)
-        handle = ctypes.windll.kernel32.GetCurrentProcess()
-        ok = ctypes.windll.psapi.GetProcessMemoryInfo(
+        get_current_process = ctypes.windll.kernel32.GetCurrentProcess
+        get_current_process.restype = wintypes.HANDLE
+        get_memory_info = ctypes.windll.psapi.GetProcessMemoryInfo
+        get_memory_info.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD)
+        handle = get_current_process()
+        ok = get_memory_info(
             handle,
             ctypes.byref(counters),
             ctypes.sizeof(PROCESS_MEMORY_COUNTERS_EX),
@@ -70,6 +76,8 @@ def _rss_windows_ctypes():
         ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem))
         return {
             "rss_bytes": int(counters.WorkingSetSize or counters.PrivateUsage or 0),
+            # (v5.44.204) what the program holds, paged out or not (core/memory_watch)
+            "private_bytes": int(counters.PrivateUsage or 0),
             "available_bytes": int(mem.ullAvailPhys or 0),
             "total_bytes": int(mem.ullTotalPhys or 0),
             "memory_load_percent": float(mem.dwMemoryLoad or 0),

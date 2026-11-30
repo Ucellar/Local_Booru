@@ -102,9 +102,7 @@ class E621Iqdb(ReverseService):
         return max(base, self._gap)
 
     def per_minute(self) -> float:
-        host = super().per_minute()
-        mine = 60.0 / self.gap()
-        return min(host, mine) if host else mine
+        return super().per_minute(self.gap())
 
     def _throttled(self) -> None:
         self._gap = min(MAX_GAP, self.gap() * 2.0)

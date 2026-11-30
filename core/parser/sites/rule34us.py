@@ -82,10 +82,12 @@ class Rule34UsSite(Site):
         if not downloads_enabled(self.ctx.settings):
             return False
         try:
-            data = self.http.get_bytes(media_url, max_bytes=80 * 1024 * 1024)
+            digest = hashlib.md5()
+            for chunk in self.http.media_chunks(media_url, max_bytes=80 * 1024 * 1024):
+                digest.update(chunk)
         except HttpFailure:
             return False
-        return hashlib.md5(data).hexdigest() == wanted
+        return digest.hexdigest() == wanted
 
 
 def _original_media_url(soup, base: str) -> str:

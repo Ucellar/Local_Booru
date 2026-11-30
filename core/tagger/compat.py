@@ -25,7 +25,9 @@ def get_session(settings=None, log_func=None, target_host=None):
     client = HttpClient(dict(settings or {}), log=log_func)
     if target_host:
         return client.session(clean_host(target_host))
+    from core.booru_route import install
     sess = IdentitySession()
+    install(sess, settings)
     sess.headers.update({"User-Agent": BROWSER_UA, "Accept": "application/json,text/html,*/*"})
     return sess
 
@@ -85,6 +87,11 @@ class Tagger:
     def grouped_tags_from_url(self, url):
         post = self.site_post_from_url(url)
         return post.groups if post else empty_tag_groups()
+
+    def parse_e621_post(self, host, raw):
+        """Build a parser Post from an e621/e926 row already fetched by the importer."""
+        site = self._site_for_host(host)
+        return site.parse(raw) if site is not None and site.engine == "e621" else None
 
     def tags_from_url(self, url):
         return groups_to_tags(self.grouped_tags_from_url(url))
@@ -165,7 +172,7 @@ class Tagger:
         return m.group(0) if m else ""
 
     # ── one file through the full parser ───────────────────────────────────
-    def process_image(self, img, persist_lock=None):
+    def process_image(self, img, persist_lock=None, *, source_match=None):
         """Old return values: tagged | nomatch | skip | retry_network."""
         from concurrent.futures import ThreadPoolExecutor
         from core.parser.engine import FileJob, ParserEngine
@@ -176,7 +183,7 @@ class Tagger:
         with ThreadPoolExecutor(max_workers=max(2, min(8, len(sites) or 2)), thread_name_prefix="parser-site") as pool:
             engine = ParserEngine(self._ctx, sites, build_reverse(self._ctx, sites), pool)
             try:
-                result = engine.process(FileJob(path=Path(img), index=1, original_path=str(img)))
+                result = engine.process(FileJob(path=Path(img), index=1, original_path=str(img), source_match=source_match))
             except Cancelled:
                 return "skip"
         return {"tagged": "tagged", "nomatch": "nomatch", "skip": "skip"}.get(result.status, "retry_network")

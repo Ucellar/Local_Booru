@@ -54,16 +54,19 @@ class ReverseService(Availability):
     def search(self, upload_path) -> ReverseOutcome:
         raise NotImplementedError
 
-    def per_minute(self) -> float:
-        """Searches a minute its host's limits allow at most (0 — no limit known)."""
+    def per_minute(self, service_gap: float = 0.0) -> float:
+        """Strictest known host or service rate. A zero interval adds no limit."""
         from core.http_rate_limiter import delay_for, requests_per_minute_for
-        if not self.host:
-            return 0.0
-        settings = getattr(self.http, "_limiter_settings", None) or self.ctx.settings
-        rpm = requests_per_minute_for(self.host, settings)
-        delay = delay_for(self.host, settings)
-        paces = [float(x) for x in (rpm, 60.0 / delay if delay > 0 else None) if x]
-        return min(paces) if paces else 0.0
+        delay = service_gap
+        rpm = 0.0
+        if self.host:
+            settings = getattr(self.http, "_limiter_settings", None) or self.ctx.settings
+            rpm = requests_per_minute_for(self.host, settings)
+            delay = max(delay, delay_for(self.host, settings))
+        if delay <= 0:
+            return float(rpm or 0)
+        pace = 60.0 / delay
+        return min(float(rpm), pace) if rpm else pace
 
     def expected_per_minute(self) -> float:
         """Searches a minute to expect before the queue has a pace of its own (``runner.lane_wait``)."""

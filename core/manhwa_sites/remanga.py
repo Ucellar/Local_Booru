@@ -56,7 +56,7 @@ class Remanga(S.Source):
         dir_ = str(c.get("dir") or unquote(key))
         status = str((c.get("status") or {}).get("name") or "") if isinstance(c.get("status"), dict) else ""
         return S.checked(S.TitleRef(                       # (v5.44.143) the program's gate — by a link too
-            site=self.name, key=dir_, url=f"{self.site()}/manga/{quote(dir_, safe='')}",
+            site=self.name, key=dir_, site_id=str(c.get("id") or ""), url=f"{self.site()}/manga/{quote(dir_, safe='')}",
             title=str(c.get("main_name") or c.get("secondary_name")).strip(), alt_titles=alt,
             type=str((c.get("type") or {}).get("name") or "") if isinstance(c.get("type"), dict) else "",
             status=status, licensed=bool(c.get("is_licensed")) or status.casefold().startswith("лицензир"),
@@ -66,6 +66,32 @@ class Remanga(S.Source):
             authors=[x["name"] for x in c.get("creators") or [] if isinstance(x, dict) and x.get("name")
                      and x.get("type") == 1],
             branches=branches))
+
+    def moved_title(self, net: S.Net, stored: dict):
+        """Recover an exact title after its old slug returned 404. A name alone is ambiguous."""
+        name = str(stored.get("title") or "").strip()
+        stable_id = str(stored.get("remanga_title_id") or "")
+        branch = str(stored.get("branch") or "")
+        if not name or not (stable_id or branch):
+            return None
+        exact = {hit.key for hit in self.search(net, name)
+                 if not hit.adult and name.casefold() in {n.casefold() for n in hit.names}}
+        if len(exact) > 10:
+            return None
+        matches = []
+        for key in sorted(exact - {stored.get("key")}):
+            try:
+                candidate = self.title(net, key)
+            except S.Missing:
+                continue
+            if name.casefold() not in {n.casefold() for n in [candidate.title, *candidate.alt_titles]}:
+                continue
+            if stable_id and candidate.site_id != stable_id:
+                continue
+            if branch and not any(b.id == branch for b in candidate.branches):
+                continue
+            matches.append(candidate)
+        return matches[0] if len(matches) == 1 else None
 
     def chapters(self, net: S.Net, title: S.TitleRef, branch: str = "") -> list:
         branch = branch or (title.best_branch().id if title.best_branch() else "")

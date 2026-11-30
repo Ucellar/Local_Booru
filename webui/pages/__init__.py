@@ -38,6 +38,10 @@ def register(router) -> None:
     gallery_read.register(router)
     from webui.pages import reader               # (v5.44.117) the one reader: a folder's title's chapters on its site
     reader.register(router)
+    from webui.pages import stats                # (v5.44.231) «Статистика»: what was watched and read, by days
+    stats.register(router)
+    from webui.pages import mylist               # (v5.44.232) «Мой список»: the titles of the sites marked
+    mylist.register(router)
     from webui.pages import catalog              # (v5.44.90) «Лента» of «Манга», «Манхва», «Видео»: the sites' titles
     catalog.register(router)
     from webui.pages import title                # (v5.44.102) a title of «Лента»: its page in the tab of the feed

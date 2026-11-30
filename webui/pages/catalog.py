@@ -164,6 +164,11 @@ def _alone_names(mode: str) -> list:
     return [s.name for s in F.sources(content_mode.shows(True, mode))]
 
 
+def _feed_pref(kind: str, mode: str) -> str:
+    # Preserve the older shared video selection for «Всё».
+    return f"feed_video_{mode}" if kind == "video" and mode in ("sfw", "nsfw") else PREF[kind]
+
+
 def _asked(req: Request, kind: str, phone: bool = False) -> "tuple[Asked, bool]":
     """(the query, whether the address said it — else the one remembered)."""
     from webui import content_mode, prefs
@@ -173,7 +178,7 @@ def _asked(req: Request, kind: str, phone: bool = False) -> "tuple[Asked, bool]"
     # exactly that name the page chooses itself («lib»): asked on a list with nothing else chosen, not the remembered
     find = " ".join(str(req.arg("find") or "").split())[:60]
     if not said and not find:
-        said = parse_qs(str(prefs.load().get(PREF[kind]) or ""))
+        said = parse_qs(str(prefs.load().get(_feed_pref(kind, mode)) or ""))
         return Asked(kind, said, mode, phone), False
     asked = Asked(kind, said or {"order": ["popular"]}, mode, phone)
     asked.find = find if kind != "video" else ""
@@ -184,9 +189,10 @@ def _asked(req: Request, kind: str, phone: bool = False) -> "tuple[Asked, bool]"
 def _remember(kind: str, asked: Asked) -> None:
     from webui import prefs
     text = urlencode(asked.pairs())
-    if str(prefs.load().get(PREF[kind]) or "") != text:
+    key = _feed_pref(kind, asked.query.mode)
+    if str(prefs.load().get(key) or "") != text:
         try:
-            prefs.save({PREF[kind]: text})
+            prefs.save({key: text})
         except OSError as exc:             # (v5.44.165) the file held (Windows): the page opens, the choice is
             _LOG.warning("the feed's choice was not remembered: %s", exc)       # remembered by the next one
 
@@ -201,6 +207,8 @@ def _tile(t: dict, kind: str = "", phone: bool = False) -> str:
     from webui.pages.get_link import link_of
     title = t["title"]
     meta = " · ".join(str(x) for x in (t["type"], t["year"] or "", t["status"]) if x)
+    if kind == "video":
+        meta = " · ".join(filter(None, [meta, ", ".join(t["sites"])]))
     picture = (f'<img src="/api/catalog/cover?c={t["cover"]}" alt="" loading="lazy" decoding="async">' if t["cover"]
                else '<span class="cat-nocover" aria-hidden="true"></span>')
     rate = f'<span class="cat-rate">★ {_rating(t["rating"])}</span>' if t["rating"] else ""
@@ -213,6 +221,9 @@ def _tile(t: dict, kind: str = "", phone: bool = False) -> str:
         target = T.href(kind, t["url"], cover=t["cover"], rating=t["rating"], name=title, phone=phone)
     elif kind == "video" and W.is_watchable(t["url"]):
         target = VW.href(t["url"], cover=t["cover"], rating=t["rating"], name=title, phone=phone)
+    elif kind == "video" and t["sites"][0] == C.LABELS["yummy"]:
+        target = t["url"]
+        hint += " — открыть на сайте"
     else:
         target = ("/m" if phone else "") + link_of(t["url"])
     return (f'<a class="cat-tile" href="{esc(target)}" title="{esc(hint)}">'
@@ -264,6 +275,13 @@ def _answer(req: Request, asked: Asked, n: int, wait: float, rest: bool = False)
         return Answer()
     notes = []
     if not rest:
+        if n == 1 and asked.kind == "video":
+            if asked.query.mode == "nsfw":
+                notes.append('<p class="cat-note quiet">YummyAnime доступен в режимах «SFW» и «Всё».</p>')
+            if asked.query.sites:
+                picks = _joined([C.LABELS[s] for s in asked.query.sites])
+                notes.append(f'<p class="cat-note quiet">Выбраны сайты: {esc(picks)}. '
+                             f'<a href="{esc(asked.href(s=None))}">Все сайты в этом режиме</a></p>')
         for labels, why in _skipped_together(got.skipped):
             notes.append(f'<p class="cat-note">Без {esc(_joined(labels))}: {esc(why)}.</p>')
         own = list(asked.query.extra)
@@ -289,6 +307,9 @@ def _answer(req: Request, asked: Asked, n: int, wait: float, rest: bool = False)
                      f'<span class="cat-spin" aria-hidden="true"></span> {esc(who)} '
                      f'{"отвечают — их тайтлы" if len(got.late) > 1 else "отвечает — его тайтлы"} добавятся сюда сами.'
                      f'</p>')
+    if asked.kind == "video" and n == 1 and got.matches and not got.late:
+        counts = " · ".join(f"{label} — {count}" for label, count in got.matches.items())
+        notes.append(f'<p class="cat-note quiet">По текущим фильтрам до сверки с библиотекой: {esc(counts)}.</p>')
     if rest:
         return Answer(got.tiles, got.more, "".join(notes), "", "")
     if asked.query.order == "popular":
@@ -450,7 +471,7 @@ def _body(req: Request, asked: Asked, n: int, got: Answer, next_href: str) -> st
     chips = "" if asked.site else _chips(asked)
     main = f'<div class="cat-main">{head}{sites}{bar}{chips}{_grid(asked, n, got, next_href)}</div>'
     side = _side(asked)
-    return (f'<form class="cat" method="get" action="{asked.path()}" data-kind="{kind}" role="search" '
+    return (f'<form class="cat" method="get" action="{asked.path()}" data-kind="{kind}" data-query="{q.sig()}" role="search" '
             f'aria-label="Лента">{main}{side}</form>')
 
 
@@ -597,6 +618,8 @@ def _side(asked: Asked) -> str:
                 f'{esc(_together(kind, q.mode))}</a>.</p></aside>')
     groups = []
     mine = C.sites_shown(kind, q.mode)
+    if kind == "video" and len(mine) == 1:
+        groups.append(f'<p class="cat-hint">Сайт ленты: {esc(C.LABELS[mine[0]])}.</p>')
     if len(mine) > 1:
         # (v5.44.149) the boxes — what the owner picked; with a site's own tag chosen only its sites are asked: the
         # others are dimmed, not unticked (unticked, they stayed so after the tag was taken away)
@@ -703,10 +726,12 @@ def phone_chips(kind: str, current: str = "feed") -> str:
         from webui.pages import phone_manga
         return phone_manga._sections(current)
     if kind == "manhwa":
-        items = (("all", "Вся манхва", "/m/manhwa"), ("feed", "Лента", "/m/manhwa/feed"))
+        items = (("all", "Вся манхва", "/m/manhwa"), ("feed", "Лента", "/m/manhwa/feed"),
+                 ("list", "Мой список", "/m/manhwa/list"))            # (v5.44.232)
         label = "Разделы манхвы"
     else:
-        items = (("all", "Сериалы", "/m/videos"), ("feed", "Лента", "/m/videos/feed"))
+        items = (("all", "Сериалы", "/m/videos"), ("feed", "Лента", "/m/videos/feed"),
+                 ("list", "Мой список", "/m/videos/list"))            # (v5.44.232)
         if content_mode.long_videos_shown():
             items += (("long", "Длинные видео", "/m/posts?section=videos"),)
         label = "Разделы видео"

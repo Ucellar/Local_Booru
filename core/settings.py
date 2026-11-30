@@ -506,6 +506,17 @@ DEFAULT_SETTINGS = {
     "separate_settings_storage": False,
     "settings_storage_dir": "",
     "large_download_warning_count": 1000,
+    "booru_route_first": 1,
+    "booru_vless_profile_2": "",
+    "booru_vless_profile_3": "",
+    "booru_route_mode": "off",
+    "booru_proxy_port": 0,
+    "booru_vless_profile": "",
+    "vless_subscription": "",          # (v5.44.218) sealed — core/vless_pool.py
+    # (v5.44.221) the program's MCP server for AI apps — core/mcp_server.py («Настройки → ИИ (MCP)»)
+    "mcp_enabled": False, "mcp_port": 47735, "mcp_token": "", "mcp_mode": "program",
+    "mcp_gallery": True, "mcp_video": True, "mcp_manga": True, "mcp_manhwa": True, "mcp_downloads": True,
+    "mcp_journal": True, "mcp_sql": False, "mcp_pictures": True, "mcp_actions": False,
     "disk_free_reserve_gb": 2.0,
     "tag_group_order": ["artist", "contributor", "character", "copyright", "species", "general", "meta", "lore", "invalid", "parody", "language", "category", "pages"],
     "tag_group_colors": {"artist": "#ff3838", "contributor": "#e67e22", "character": "#00a000", "copyright": "#ff54a7", "species": "#22a6b3", "general": "#004cff", "meta": "#ff9900", "lore": "#9b59b6", "invalid": "#7f8c8d", "parody": "#ff54a7", "language": "#cc8800", "category": "#00aaaa", "pages": "#888888"},
@@ -514,7 +525,7 @@ DEFAULT_SETTINGS = {
     "hide_technical_tags": True,
     "hide_meta_tags": False,
     "hide_rating_tags": False,
-    "hotkeys": {"previous": "A", "next": "D", "favorite": "F", "fit": "W", "volume": "E", "back": "Q", "fullscreen": "F11", "zoom_in": "+", "zoom_out": "-", "zoom_reset": "0"},
+    "hotkeys": {"previous": "A", "next": "D", "favorite": "F", "fit": "W", "volume": "E", "back": "Q", "fullscreen": "F11", "zoom_in": "+", "zoom_out": "-", "zoom_reset": "0", "random": "R"},
     # Sidebar modules: free page tree.  Legacy 4-workspace filtering can be
     # disabled; by default v326 lets the user put any page inside any page.
     "interface_free_navigation": True,
@@ -528,6 +539,19 @@ DEFAULT_SETTINGS = {
     # (Chromium's --disable-gpu; for drivers that leave half-drawn frames).  Read at start, before the application
     # object (ui/program_window.browser_flags).
     "webview_gpu": "auto",
+    # (v5.44.224) The page's player on the whole screen: its picture is drawn by the window itself, under the page
+    # (ui/video_under.py) — not by the window's browser, whose frames may reach the window half-drawn.
+    "video_under": True,
+    # (v5.44.227) The program opens where it was closed: the page of the main window and the tabs of the window of
+    # tabs (core/window_place.py); off — the first page of the gallery, as before.
+    "window_restore_place": True,
+    # (v5.44.230) The built program asks GitHub once a day whether a newer release is out and says so on its pages
+    # (core/release_check.py); the program run from its source folder never asks.
+    "release_check": True,
+    # (v5.44.231) The window's × hides the window to the icon by the clock instead of ending the program
+    # (ui/tray.py); off — × ends the program, as before.  ``close_to_tray_said`` — the word about it was shown once.
+    "close_to_tray": False,
+    "close_to_tray_said": False,
     # New web gallery (webui): 0 = any free port on 127.0.0.1; pictures per page.
     "webui_port": 0,
     "phone_access": False,             # (v5.44.64) the owner's phone let in through Tailscale (core/phone_access)
@@ -846,10 +870,21 @@ def load_settings():
                 return deep_merge(DEFAULT_SETTINGS, raw_loaded)
     return _drop_removed_reverse_services(_lock_to_active_portable_workspace(DEFAULT_SETTINGS.copy()))
 
+_WRITTEN = [0]                 # how many times this run wrote the settings (:func:`written`)
+
+
 def _atomic_write_settings(path, data):
     """Write settings atomically and keep the previous good version as ``.bak``."""
     from core.file_safety import write_json_kept
     write_json_kept(path, data, dict)
+    _WRITTEN[0] += 1
+
+
+def written() -> int:
+    """How many times this run has written the settings.  A reader that tells a change by the file's time alone misses
+    two writes in one tick of the Windows clock (24.11.2026: the pages of ``python -m webui`` kept the settings of
+    before — a site deleted and restored at once, «Порядок» of the reverse search not shown)."""
+    return _WRITTEN[0]
 
 
 def _settings_json(settings) -> str:

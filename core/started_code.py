@@ -23,7 +23,12 @@ From :func:`install` on (the first lines of ``app.py`` and of ``python -m webui`
   with «Перезапустить» (``webui/html.update_notice``).  A changed file is believed at the look after the one that saw
   it change — an update half copied is not offered;
 * from then on a traceback shows the lines of the code that ran, not of the file that replaced it (``linecache`` is
-  given them — :func:`_keep_lines`).
+  given them — :func:`_keep_lines`);
+* (v5.44.235) an update that waits is made ready for the start it waits for: the same thread compiles the folder's
+  new code (:func:`_warm` — the bytecode of the files *as they are on the disk now*, written beside them as any
+  start would write it), so the first start after an update does not compile the whole program while the person
+  looks at an empty screen (the owner's log, 29.11.2026: the first start after an update — 18 and 43 seconds, the
+  next one — 2).
 
 The bytecode beside the code (``__pycache__``) is used as always — it is checked against the kept file's own time and
 size, so the bytecode of a newer file is never taken for the old one — and written only while the file on the disk is
@@ -63,7 +68,7 @@ _UNLISTED: list = []                        # folders of the start that could no
 _ON_DISK: set = set()                       # files too big to keep: read from the disk, as before
 _READ = threading.Event()                   # every kept folder has been read through
 _STOP = threading.Event()                   # (a check) the looks at the folder end
-_STATE = {"installed": False, "stamp": None, "disk": "", "waiting": "", "lines": False}
+_STATE = {"installed": False, "stamp": None, "disk": "", "waiting": "", "lines": False, "warmed": ""}
 _VERSION_LINE = re.compile(r'^VERSION\s*=\s*["\']([^"\']+)["\']', re.M)
 
 
@@ -333,18 +338,79 @@ def _look() -> None:
     _STATE["waiting"] = waiting
 
 
+def _fresh(source: str, st) -> bool:
+    """The bytecode beside ``source`` is that of the file as it is now (its time and size are written in it)."""
+    try:
+        with open(importlib.util.cache_from_source(source), "rb") as fh:
+            head = fh.read(16)
+    except (OSError, NotImplementedError, ValueError):
+        return False
+    return (len(head) == 16 and head[:4] == importlib.util.MAGIC_NUMBER and head[4:8] == b"\0\0\0\0"
+            and int.from_bytes(head[8:12], "little") == int(st.st_mtime) & 0xFFFFFFFF
+            and int.from_bytes(head[12:16], "little") == st.st_size & 0xFFFFFFFF)
+
+
+def _warm() -> int:
+    """(v5.44.235) The code of the update that waits is compiled for the start it waits for: every ``.py`` of the kept
+    folders whose bytecode is not that of the file on the disk now — written beside it, whole or not at all
+    (``py_compile``), one file after another with a breath between them.  The running program does not use it (it
+    lives on the code of its start); a file replaced again after this is compiled again by the start, as always.
+    Nothing is written where Python was told not to (``-B``, ``PYTHONDONTWRITEBYTECODE``) or cannot (five files in a
+    row refused — a folder not to be written to).  The number of files compiled."""
+    import py_compile
+    if sys.dont_write_bytecode:
+        return 0
+    sources = []
+    for folder in KEPT:
+        for base, folders, names in os.walk(os.path.join(ROOT, folder)):
+            folders[:] = [name for name in folders if name != "__pycache__" and not name.startswith(".")]
+            sources.extend(os.path.join(base, name) for name in names if name.endswith(".py"))
+    done = refused = 0
+    for source in sources:
+        if _STOP.is_set() or refused >= 5:
+            break
+        try:
+            if _fresh(source, os.stat(source)):
+                continue
+            py_compile.compile(source, doraise=True, quiet=2)
+            done, refused = done + 1, 0
+        except OSError as exc:
+            refused += 1
+            _LOG.debug("not compiled for the next start: %s: %s", source, exc)
+        except (py_compile.PyCompileError, ValueError) as exc:        # (a file that is not Python: the start says so)
+            _LOG.debug("not compiled for the next start: %s: %s", source, exc)
+        _STOP.wait(0.004)
+    return done
+
+
 def _watch() -> None:
     try:
         _read_everything()
     except OSError as exc:                    # (a folder that cannot be listed: its files are read when needed)
         _LOG.warning("the program's code was not read whole at the start: %s", exc)
+    seen = ""
     while not _STOP.is_set():
         try:
             _look()
         except (OSError, ImportError, ValueError) as exc:     # one look less; the next one is due
             _LOG.debug("the folder's version not looked at: %s", exc)
+        waiting = str(_STATE["waiting"] or "")
+        if waiting and waiting == seen and _STATE["warmed"] != waiting:
+            # an update seen at two looks running (its files have had the time to be copied): made ready
+            try:
+                count = _warm()
+                _LOG.info("update %s: %d files compiled for the next start", waiting, count)
+            except OSError as exc:
+                _LOG.debug("the update's code not compiled for the next start: %s", exc)
+            _STATE["warmed"] = waiting
+        seen = waiting
         if _STOP.wait(LOOK_EVERY):
             return
+
+
+def update_ready() -> str:
+    """The version whose code has been compiled for the next start (:func:`_warm`) — "" while none has."""
+    return str(_STATE["warmed"] or "")
 
 
 def update_waiting() -> str:

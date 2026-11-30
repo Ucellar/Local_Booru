@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import threading
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Callable
 
+from core.lru import LRUCache
 from core.parser.http import HttpClient
 
 
@@ -15,7 +17,8 @@ class ParserContext:
     log: Callable[[str], None]
     activity: Callable[[str, str, str], None] = lambda _label, _status, _path: None
     # tag-category memo shared by all workers: host -> {tag: category}
-    tag_categories: dict = field(default_factory=dict)
+    tag_categories: dict = field(default_factory=lambda: defaultdict(
+        lambda: LRUCache(16384, name="parser tag categories")))
     tag_categories_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def setting_float(self, key: str, default: float, low: float, high: float) -> float:

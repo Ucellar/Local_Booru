@@ -232,10 +232,11 @@ class Open:
     its reverse search (``ticket``)."""
 
     __slots__ = ("job", "state", "waiting", "pending", "found", "saving", "failed", "leaving", "ticket", "writes",
-                 "writes_over")
+                 "writes_over", "progress")
 
     def __init__(self, job, state, waiting: set):
         self.job, self.state, self.waiting = job, state, set(waiting)
+        self.progress = None
         self.writes = 0               # its tasks of «запись в библиотеку» (saves, the site journal)
         self.writes_over = False      # …and none will come any more
         self.pending: list = []       # finds not written yet
@@ -447,6 +448,7 @@ class ReverseLane:
         self._cond = threading.Condition()
         self._closed = False
         self.asking = ""
+        self.parked = 0            # ready tickets waiting on disk behind this service
         self.answered = 0
         self.pace = Pace()
         self.passed = Share()     # of the files it answered lately, how many it did not find (they go on)
@@ -477,7 +479,7 @@ class ReverseLane:
 
     def waiting(self) -> int:
         with self._cond:
-            return len(self._queue)
+            return len(self._queue) + self.parked
 
     def snapshot(self) -> dict:
         waiting = self.waiting()

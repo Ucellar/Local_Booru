@@ -180,21 +180,20 @@
     if (extra) step.append(extra);
   }
 
-  function tellError(err, kind) {
+  function tellError(err, offerSavedPage, listUrl) {
     const data = err.data || {};
     let extra = null;
-    if (data.sfw || /«SFW»/.test(err.message)) {
+    if (listUrl) {
+      // (v5.44.239) a page of the site's list of videos: every video of it and of its other pages, each set its folder
+      extra = button("gl-btn small", "Найти все видео списка", () => findLink("video", listUrl, "", "", false, false, true));
+      extra.classList.add("gl-find-list");
+    } else if (data.sfw || /«SFW»/.test(err.message)) {
       extra = button("gl-btn quiet small", "Показать всё");
       extra.dataset.action = "content-mode";
       extra.dataset.mode = "all";
       keepField(field.value.trim(), true);
-    } else if (kind === "video") {
-      // (v5.44.116) the sites — the server's lists (manhwa_get.SITES; the ones of hentai only outside «SFW»)
-      const sites = box.dataset.sites || "", adultSites = box.dataset.adultSites || "";
-      extra = el("span", "gl-step-more", (sites ? "Мангу и манхву программа берёт с " + sites
-        + (adultSites ? ", хентай — с " + adultSites : "") + "; с других сайтов — только видео. " : "")
-        + "Сайт не пускает программу — сохраните его страницу в браузере (Ctrl+S) и дайте её программе: ");
-      extra.append(savedPicker());
+    } else if (offerSavedPage) {
+      extra = savedPicker();
     }
     tell(err.message, true, extra);
   }
@@ -293,7 +292,6 @@
   async function ask(text, fresh) {
     text = String(text || "").trim();
     if (!text) { tell("Вставьте ссылку или напишите название", true); field.focus(); return; }
-    keepField(text);
     finding = null;
     clearTimeout(markTimer);
     markGen += 1;
@@ -307,6 +305,7 @@
       tellError(err);
       return;
     }
+    keepField(w.transient ? "" : text);
     showMark(w.label);
     if (w.kind === "booru") {
       tell("Это пост booru-сайта — открываю «Галерея (booru)»…");
@@ -331,21 +330,22 @@
       openTitle(w.url, text);
       return;
     }
-    findLink("video", w.url, "", w.site, fresh);
+    findLink("video", w.url, "", w.site, fresh, w.transient);
   }
 
-  async function findLink(kind, url, branch, siteLabel, fresh) {
+  async function findLink(kind, url, branch, siteLabel, fresh, transient, whole) {
     busy(true);
-    tell(kind === "manhwa" ? (siteLabel ? siteLabel + ": ищу тайтл…" : "Ищу тайтл…") : "Читаю страницу…");
+    tell(kind === "manhwa" ? (siteLabel ? siteLabel + ": ищу тайтл…" : "Ищу тайтл…")
+      : whole ? "Ищу все видео списка — читаю его страницы…" : "Ищу видео…");
     try {
       const reply = await postJson(KINDS[kind].find, kind === "manhwa"
-        ? { url, branch: branch || "", ...(fresh ? { again: true } : {}) } : { url });
+        ? { url, branch: branch || "", ...(fresh ? { again: true } : {}) } : { url, ...(whole ? { list: true } : {}) });
       finding = { kind, id: reply.id, text: field.value.trim(), url };
-      store("gl-last", JSON.stringify(finding));
+      store("gl-last", transient ? "" : JSON.stringify(finding));
       waitFound();
     } catch (err) {
       busy(false);
-      tellError(err, kind);
+      tellError(err);
     }
   }
 
@@ -385,7 +385,7 @@
       return;
     }
     const why = st.failed || st.error || (st.status === "stopped" ? "Поиск остановлен" : "Не нашлось — проверьте ссылку");
-    tellError(new Error(why), mine.kind);
+    tellError(new Error(why), st.offer_saved_page, st.offer_list && mine.kind === "video" ? mine.url : "");
   }
 
   function hideCard() {
@@ -590,8 +590,7 @@
         a.append(block);
       }
     });
-    // (v5.44.152) the voice-overs only in players the program takes nothing from: by player — why, and where they
-    // can be watched (the title's page of the site: the window opens it in the usual browser)
+    // Catalogue entries with no playable address are grouped by player.
     if (f.choose === "dubs") {
       (f.closed || []).forEach((c) => {
         const line = el("p", "gl-note gl-closed", "Только в плеере " + c.player + ": " + c.names.join(", ") + ". " + c.why + ".");
@@ -607,15 +606,18 @@
     }
     const notes = [];
     if (f.episodes) notes.push("Серии сайт показывает на своих страницах — прочитано страниц серий: " + f.episodes + ".");
-    if (f.streams) notes.push("Ещё на странице видео потоком DASH (.mpd): такие программа не скачивает.");
-    if (f.hidden) notes.push("Часть ссылок плеер прячет (зашифрованы или вместо них заглушки): такие программа не скачивает.");
-    if (f.frames && f.frames.length) notes.push("На странице есть плеер другого сайта (" + f.frames.join(", ") + "): оттуда программа не скачивает.");
+    if (f.streams) notes.push("Часть потоков на странице недоступна для скачивания.");
+    if (f.hidden) notes.push("Для части видео плеер указал код или заглушку вместо прямой ссылки.");
+    if (f.frames && f.frames.length) notes.push("Встроенные плееры на странице: " + f.frames.join(", ") + ".");
     notes.forEach((text) => a.append(el("p", "gl-note", text)));
 
     const actions = el("div", "gl-actions");
     const goButton = iconButton("gl-btn primary", ICON.down);
     const go = goButton.node;
     actions.append(go);                // (v5.44.89) no way to the page of before: «Скачать» is the menu's tab alone
+    const open = el("a", "gl-btn", "Открыть видео");
+    open.hidden = true;
+    if (f.single) actions.append(open);
     // (v5.44.106) a series of YummyAnime, (v5.44.109) of Hentasis: «Смотреть» — watched without downloading (the
     // program says which links it shows: /api/watch/can); (v5.44.116) «Смотреть онлайн» — the phone's words too
     fetch("/api/watch/can?url=" + encodeURIComponent(f.page_url || ""), { credentials: "same-origin" })
@@ -630,13 +632,18 @@
     a.append(sum);
 
     const pick = f.choose === "dubs" ? dubsPicker(f, count, findId) : filesPicker(f, count);
-    card.append(pick.node);
+    card.append(pick.node, LB.videoFollow(f, findId, pick.quality, pick.merge));
 
     function count() {
       const files = pick.chosen();
       const job = jobs.video;
+      if (f.single) {
+        const cardId = job && String(job.find) === String(findId) && job.card_id;
+        open.hidden = !cardId;
+        if (cardId) open.href = "/post/" + cardId;
+      }
       const other = !!(job && RUNNING.includes(job.status) && String(job.find) !== String(findId));
-      const said = f.choose === "dubs" || files.some((i) => f.files[i].kind !== "video")
+      const said = f.single ? "видео" : f.choose === "dubs" || files.some((i) => f.files[i].kind !== "video")
         ? plural(files.length, ["файл", "файла", "файлов"]) : plural(files.length, ["серию", "серии", "серий"]);
       // (v5.44.150) nothing ticked, «Заменить картинку у серий в папке» is: the pictures alone are downloaded
       const again = pick.repicture ? pick.repicture() : 0;
@@ -652,7 +659,9 @@
         files.forEach((i) => { bytes += Number(f.files[i].size) || 0; approx = approx || !!f.files[i].stream; });
       }
       sum.textContent = ((files.length || again) && bytes ? (approx ? "≈ " : "") + megabytes(bytes) + ", " : "")
-        + "в папку «" + folderName(f.folder) + "» — " + (f.new_folder ? "новая" : "уже есть, новые серии лягут в неё")
+        + (f.single ? "в «Видео → Длинные видео»"
+          : f.listing ? "каждая сборка — своей папкой в «Видео» (" + plural(f.listing, ["сборка", "сборки", "сборок"]) + ")"
+          : "в папку «" + folderName(f.folder) + "» — " + (f.new_folder ? "новая" : "уже есть, новые серии лягут в неё"))
         + (other ? " · начнётся после текущего скачивания" : "");
     }
 
@@ -682,10 +691,7 @@
 
   function findOther(address) {
     field.value = address;
-    showMark("Видео");
-    keepField(address);
-    hideCard();
-    findLink("video", address, "", "");
+    ask(address);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
@@ -714,7 +720,7 @@
     const keys = [...groups.keys()].sort((a, b) => (a === "\u0000") - (b === "\u0000"));
     const go = button("gl-btn small", "");
     go.hidden = true;
-    node.append(gridHead(f.files.every((x) => x.kind === "audio") ? "Файлы" : "Серии", f.files.length,
+    node.append(gridHead(f.single || f.listing ? "Видео" : f.files.every((x) => x.kind === "audio") ? "Файлы" : "Серии", f.files.length,
       [quick([["new", "новые"], ["all", "все"], ["none", "ничего"]], (how) => {
         boxes().forEach((t) => {
           if (t.disabled) return;
@@ -736,7 +742,7 @@
         t.tick.checked = !t.tick.disabled && x.kind === "video";
         t.cell.dataset.state = x.have === "whole" || x.have === "other" ? "have" : x.blocked ? "wait" : "";
         if (t.cell.dataset.state === "have") t.cell.querySelector(".gl-tile-icon").append(svg(ICON.check, 12));
-        t.tick.setAttribute("aria-label", (x.kind === "audio" ? "Звук " + (x.title || x.name) : "Серия " + (x.label || ""))
+        t.tick.setAttribute("aria-label", (f.single ? f.title : x.kind === "audio" ? "Звук " + (x.title || x.name) : "Серия " + (x.label || ""))
           + (said ? ", " + said : ""));
         paintTile(t.tick);
         grid.append(t.cell);
@@ -750,7 +756,7 @@
     return {
       node, go,
       chosen: () => boxes().filter((t) => t.checked).map((t) => Number(t.value)),
-      empty: () => (boxes().some((t) => !t.disabled) ? "Отметьте серии" : "Всё уже скачано"),
+      empty: () => (boxes().some((t) => !t.disabled) ? (f.single ? "Отметьте видео" : "Отметьте серии") : "Всё уже скачано"),
       quality: () => "", merge: () => false, weight: () => 0,
     };
   }
@@ -864,7 +870,7 @@
       const real = known.releases[name];
       const size = real && real.known ? real.height + "p" : best ? "до " + best + "p" : "";
       const cut = !real || real.clean === null || real.clean === undefined ? ""
-        : real.clean ? "без перемонтажа" : "перемонтаж студии";
+        : real.clean ? "по длительности похоже на оригинал" : "возможен перемонтаж";
       return [size, cut, players.join(", ")].filter(Boolean).join(" · ");
     }
 
@@ -876,8 +882,9 @@
       const on = merge.tick.checked && p && p.group && voices().length > 0;
       pictureNote.hidden = !on;
       if (on) {
-        const cut = p.clean === true ? ", без перемонтажа" : p.clean === false ? ", перемонтаж студии" : "";
-        pictureNote.textContent = "Картинка серий — от «" + p.title + "»: " + p.height + "p" + cut
+        const cut = p.clean === true ? ", по длительности похоже на оригинал" : p.clean === false ? ", возможен перемонтаж" : "";
+        const size = p.height_known ? p.height + "p" : "разрешение неизвестно";
+        pictureNote.textContent = "Кандидат на картинку серий — «" + p.title + "»: " + size + cut
           + (p.lent ? ". Её озвучка не отмечена — скачается только ради картинки, её звук в файл серии не пойдёт." : ".");
       }
       const lower = known.lower || {};
@@ -886,8 +893,8 @@
       if (!can) again.tick.checked = false;
       else {
         again.node.querySelector("span").textContent = "Заменить картинку у "
-          + plural(lower.episodes, ["серии", "серий", "серий"]) + " в папке: сейчас до " + lower.height + "p, станет "
-          + p.height + "p";
+          + plural(lower.episodes, ["серии", "серий", "серий"]) + " в папке: сейчас до " + lower.height + "p"
+          + (p.height_known ? ", кандидат " + p.height + "p" : "");
       }
     }
 

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from webui.html import esc
 from webui.server import Request, Response
+from core.file_safety import replace_retrying
 
 SAUCENAO_KEY_PAGE = "https://saucenao.com/user.php?page=search-api"
 _SERVICES = (("enable_fluffle", "Fluffle", True, "e621, FurAffinity, Twitter, Bluesky, Inkbunny — за секунды"),
@@ -395,7 +396,7 @@ def save_cookies(req: Request) -> Response:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + ".tmp")
     tmp.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
-    tmp.replace(target)
+    replace_retrying(tmp, target)
     has_cf = any("\tcf_clearance\t" in ln for ln in good)
     return Response.json({"ok": True, "lines": len(good), "cf_clearance": has_cf})
 

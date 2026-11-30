@@ -19,7 +19,7 @@ html[data-skin="steam"] .dl:not(.dl-phone) {
   gap: 18px; min-height: 218px; padding: 20px var(--dls-inset) 18px;
   color: var(--dls-text); background: var(--dls-hero); border: 1px solid #4e5a69; overflow: hidden;
 }
-.dl .dls-active[draggable="true"], .dl .dls-row { cursor: grab; user-select: none; }
+.dl .dls [data-dls-movable] { cursor: grab; user-select: none; touch-action: none; }
 .dl .dls-active.dls-dragging, .dl .dls-row.dls-dragging { opacity: .48; cursor: grabbing; }
 .dl .dls-active.dls-dragging { border: 1px dashed var(--dls-blue); }
 .dl .dls-active.dls-target { outline: 2px solid var(--dls-blue); outline-offset: -2px; }
@@ -30,7 +30,7 @@ html[data-skin="steam"] .dl:not(.dl-phone) {
   background: linear-gradient(90deg, #10172042, #10172038 37%, #101720a3 70%, var(--dls-hero)),
               linear-gradient(0deg, #101720cc, #10172038 74%);
 }
-.dl .dls-title { z-index: 2; align-self: start; min-width: 0; margin-top: 13px; pointer-events: none; }
+.dl .dls-title { z-index: 2; align-self: start; min-width: 0; margin-top: 13px; }
 .dl .dls-title h2 { max-width: 680px; margin: 8px 0; font: 700 clamp(24px, 3vw, 47px)/1.06 var(--font-head, inherit);
   letter-spacing: -.024em; text-shadow: 0 2px 12px #000c; overflow-wrap: anywhere; display: -webkit-box;
   -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }

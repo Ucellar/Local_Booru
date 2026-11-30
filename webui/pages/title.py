@@ -152,19 +152,20 @@ def _frame(kind: str, title: str, body: str, phone: bool = False, status: int = 
     if phone:
         from webui.pages import phone as P
         return P.page(title, body, status, active=kind, heading=HEADS[kind], back=f"/m/{kind}/feed",
-                      top=P.mode_switch(), scripts=("title", "covers"), kind="m-title-page",     # (v5.44.123) covers
+                      top=P.mode_switch(), scripts=("mylist", "title", "covers"), kind="m-title-page",   # (v5.44.123)
                       head='<link rel="stylesheet" href="/static/title.css">'
-                           '<link rel="stylesheet" href="/static/covers.css">')
+                           '<link rel="stylesheet" href="/static/covers.css">'
+                           '<link rel="stylesheet" href="/static/mylist.css">')
     if kind == "manga":
         from webui.pages import manga
         tabs = tuple((label, link, key == "feed") for key, label, link in manga.TABS)
         return Response.html(page_frame(title, body, active="manga", subnav=False, kind="title", tabs=tabs,
-                                        top_search=manga._search_form("", "newest"), assets=("title", "covers")),
+                                        top_search=manga._search_form("", "newest"), assets=("mylist", "title", "covers")),
                              status=status)
     from webui.pages import manhwa
     tabs = tuple((label, link, key == "feed") for key, label, link in manhwa.TABS)
     return Response.html(page_frame(title, body, active="manhwa", subnav=False, kind="title", tabs=tabs,
-                                    top_search=manhwa._search_form(""), assets=("title", "covers")), status=status)
+                                    top_search=manhwa._search_form(""), assets=("mylist", "title", "covers")), status=status)
 
 
 def _rating(text: str) -> float:
@@ -226,6 +227,9 @@ def page(req: Request, kind: str, phone: bool = False) -> Response:
             active=kind, what=WHAT[kind], reason="", hentai=mode == "sfw", back=back, back_label="К ленте"))
         hidden = "<template data-tt-hidden>" + words + "</template>"
     places = ' data-reader="/m/online" data-get="/m/get"' if phone else ""     # (v5.44.105) the phone's pages
+    from webui.pages import mylist                 # (v5.44.232) «Мой список»: shown once the title has come (title.js)
+    mark = mylist.box(url, kind, shown=False, name_from="[data-tt-name]", alt_from="[data-tt-alt]",
+                      cover_from="[data-tt-cover] img", hentai=True if gallery else None)
     body = f"""<div class="tt" id="title-page" data-url="{esc(url)}" data-kind="{esc(kind)}" data-gallery="{gallery or ''}"
   data-rating="{rating or ''}" data-back="{esc(back)}" data-site="{esc(site)}" data-branch="{esc(branch)}"
   data-mode="{esc(mode)}" data-name="{esc(name)}"{places}>
@@ -237,6 +241,7 @@ def page(req: Request, kind: str, phone: bool = False) -> Response:
       <h1 class="tt-name" id="tt-name" data-tt-name>{esc(name or "Тайтл")}</h1>
       <p class="tt-alt" data-tt-alt hidden></p>
       <div class="tt-numbers" data-tt-numbers>{rate}</div>
+      {mark}
       <p class="tt-wait" data-tt-wait role="status">Читаю тайтл с сайта {esc(site)}…</p>
     </div>
   </section>

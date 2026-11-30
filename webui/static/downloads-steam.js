@@ -59,6 +59,7 @@
     image.alt = "";
     image.draggable = false;
     image.decoding = "async";
+    image.loading = "lazy";                      // (v5.44.210) only the rows seen: a queue of hundreds asked them all
     image.addEventListener("error", () => {
       if (image.isConnected) node.failedAt = Date.now();
       image.remove();
@@ -162,7 +163,7 @@
     };
   }
 
-  LB.createSteamDownloads = (board, send) => {
+  LB.createSteamDownloads = (board, send, readState, say) => {
     const active = board.querySelector('[data-dl-lane="active"]');
     const lanes = [...board.querySelectorAll(".dls-lane")];
     const title = active.querySelector(".dls-title h2");
@@ -179,22 +180,51 @@
     const warning = board.querySelector(".dls-warning");
     const rows = new Map();
     let state = null;
+    let latestPaint = null;
+    let press = null;
     let dragging = null;
     let dragTarget = null;
-    let onControl = false;
+    let scrollFrame = 0;
     let activeControls = "";
-    let pending = false;
+    let pending = Promise.resolve();
     const chart = renderChart(active.querySelector("[data-dl-chart]"), () => Boolean(dragging));
 
-    async function mutate(route, data, button) {
-      if (pending) return;
-      pending = true;
-      try { await send(endpoint + route, data, button); }
-      finally { pending = false; }
+    function serialize(action, button) {
+      if (button?.disabled) return;
+      if (button) button.disabled = true;
+      pending = pending.then(action).catch((error) => say(error.message, true)).finally(() => {
+        if (button) button.disabled = false;
+      });
     }
 
-    function move(id, lane, before = null, button, revision = state?.revision) {
-      if (id && state && before !== id) return mutate("steam-move", { id, lane, before, revision }, button);
+    function mutate(route, data, button) {
+      serialize(() => send(endpoint + route, data), button);
+    }
+
+    function laneOf(data, id) {
+      if (data.active?.id === id) return "active";
+      return ["next", "later"].find((lane) => data[lane].some((row) => row.id === id));
+    }
+
+    function move(id, lane, before = null, button) {
+      if (!id || !state || before === id) return;
+      const sourceLane = laneOf(state, id);
+      serialize(async () => {
+        // Read after earlier actions settle. Require the source and anchor still to be in their displayed lanes.
+        const latest = await readState();
+        if (latest && lane === "active" && latest.active?.id === id) return;
+        if (!state || !latest || !sourceLane || laneOf(latest, id) !== sourceLane ||
+            (before && laneOf(latest, before) !== lane)) {
+          say("Очередь изменилась. Попробуйте ещё раз.", true);
+          return;
+        }
+        if (sourceLane === lane) {
+          if (lane === "active") return;
+          const rows = latest[lane];
+          if ((rows[rows.findIndex((row) => row.id === id) + 1]?.id || null) === before) return;
+        }
+        await send(endpoint + "steam-move", { id, lane, before, source: sourceLane, revision: latest.revision });
+      }, button);
     }
 
     function drawActive(data) {
@@ -203,7 +233,7 @@
       const statusText = { paused: "На паузе", stopping: "Останавливается", waiting: "Ждёт ответа", starting: "Запускается" };
       active.dataset.state = current;
       active.dataset.dlId = row?.id || "";
-      active.draggable = Boolean(row?.id && current !== "stopping");
+      active.toggleAttribute("data-dls-movable", Boolean(row?.id && current !== "stopping"));
       status.textContent = data.switching ? "Переключаю загрузку…" : row ?
         (statusText[current] || (row.processing_only ? "Обрабатываю файлы" : "Загружается")) :
         data.nativeBusy ? "Завершаются предыдущие загрузки" : "Нет активной загрузки";
@@ -230,11 +260,11 @@
         if (row?.can_defer !== false && row?.id && current !== "stopping") buttons.push(control("later", "Отложить", false,
           (button) => move(row.id, "later", null, button)));
         if (row?.skip) buttons.push(control("skip", row.skip, false,
-          (button) => send(endpoint + "act", { key: row.key, act: "skip", task: row.task }, button)));
+          (button) => mutate("act", { key: row.key, act: "skip", task: row.task }, button)));
         if (row?.stop && current !== "stopping") buttons.push(control("stop", "Остановить", false,
           (button) => mutate("steam-remove", { id: row.id }, button)));
         if (row?.pause || row?.resume) buttons.push(control(row.resume ? "play" : "pause", row.resume ? "Продолжить" : "Пауза", true,
-          (button) => send(endpoint + "act", { key: row.key, act: row.resume ? "resume" : "pause", task: row.task }, button)));
+          (button) => mutate("act", { key: row.key, act: row.resume ? "resume" : "pause", task: row.task }, button)));
         actions.replaceChildren(...buttons);
       }
       const traffic = data.traffic || {};
@@ -251,17 +281,24 @@
       const lane = section.dataset.dlLane;
       const target = section.querySelector("ol");
       const wanted = list.map((row) => {
-        const signature = JSON.stringify([lane, row]);
+        const signature = JSON.stringify([lane, row.kind, row.title, row.hidden, row.can_defer]);
+        const subtitle = [row.kind, row.sub, row.can_defer === false ? "Можно скачать сейчас или оставить в очереди" : ""]
+          .filter(Boolean).join(" · ");
+        const progressText = row.part == null ? "" : percent(row.part) + "%";
         const existing = rows.get(row.id);
         if (existing?.signature === signature) {
+          if (existing.description.textContent !== subtitle) existing.description.textContent = subtitle;
+          if (existing.progress.textContent !== progressText) existing.progress.textContent = progressText;
           cover(existing.node.querySelector(".dls-thumb"), row);
           return existing.node;
         }
         const node = document.createElement("li");
         node.className = "dls-row";
         node.dataset.dlId = row.id;
-        node.draggable = true;
+        node.setAttribute("data-dls-movable", "");
         node.tabIndex = 0;
+        node.setAttribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown");
+        node.title = "Изменить порядок: Alt+↑ / Alt+↓";
         const picture = document.createElement("div");
         picture.className = "dls-thumb";
         picture.setAttribute("aria-hidden", "true");
@@ -271,12 +308,11 @@
         const heading = document.createElement("h3");
         heading.textContent = row.title || "Загрузка";
         const description = document.createElement("p");
-        description.textContent = [row.kind, row.sub, row.can_defer === false ? "Можно скачать сейчас или оставить в очереди" : ""]
-          .filter(Boolean).join(" · ");
+        description.textContent = subtitle;
         name.append(heading, description);
         const progress = document.createElement("div");
         progress.className = "dls-progress";
-        progress.textContent = row.part == null ? "" : percent(row.part) + "%";
+        progress.textContent = progressText;
         const buttons = document.createElement("div");
         buttons.className = "dls-actions";
         buttons.append(control("play", "Загрузить сейчас", true, (button) => move(row.id, "active", null, button)));
@@ -286,7 +322,7 @@
           (button) => move(row.id, "next", null, button)));
         buttons.append(control("close", "Убрать", false, (button) => mutate("steam-remove", { id: row.id }, button)));
         node.append(picture, name, progress, buttons);
-        rows.set(row.id, { signature, node });
+        rows.set(row.id, { signature, node, description, progress });
         return node;
       });
       const current = [...target.children];
@@ -303,8 +339,9 @@
     }
 
     function paint(data) {
+      latestPaint = data;
+      if (press) return;
       state = data;
-      if (dragging) return;
       board.hidden = !data;
       if (!data) return;
       const focused = document.activeElement;
@@ -332,28 +369,28 @@
     }
 
     function endDrag(repaint = true) {
-      if (!dragging) return;
-      dragging.node.classList.remove("dls-dragging");
+      if (!press) return;
+      const { pointerId } = press;
+      press = null;
+      dragging?.node.classList.remove("dls-dragging");
       dragging = null;
-      onControl = false;
+      cancelAnimationFrame(scrollFrame);
       showDrop(null);
-      if (repaint) paint(state);
+      if (board.hasPointerCapture(pointerId)) board.releasePointerCapture(pointerId);
+      if (repaint) paint(latestPaint);
     }
 
-    board.addEventListener("pointerdown", (event) => { onControl = Boolean(event.target.closest("button, [data-dl-chart]")); });
-    board.addEventListener("dragstart", (event) => {
-      const node = event.target.closest("[data-dl-id]");
-      if (!node?.dataset.dlId || onControl || pending) { event.preventDefault(); return; }
-      const id = node.dataset.dlId;
-      const item = [state.active, ...state.next, ...state.later].find((row) => row?.id === id);
-      dragging = { id, node, revision: state.revision, canDefer: item?.can_defer !== false };
-      event.dataTransfer.setData("text/plain", dragging.id);
-      event.dataTransfer.effectAllowed = "move";
-      node.classList.add("dls-dragging");
-      chart(state.traffic?.samples, state.active?.title || "");
+    board.addEventListener("pointerdown", (event) => {
+      if (!state || press || !event.isPrimary || event.button !== 0 ||
+          event.target.closest("button, [data-dl-chart]")) return;
+      const node = event.target.closest("[data-dls-movable]");
+      if (!node) return;
+      press = { node, pointerId: event.pointerId, x: event.clientX, y: event.clientY };
     });
 
-    function destination(section, event) {
+    function destination(event) {
+      const section = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-dl-lane]");
+      if (!section || !board.contains(section)) return null;
       const lane = section.dataset.dlLane;
       if (lane === "active") return dragging.node === active ? null : { node: active, lane, before: null };
       if (lane === "later" && !dragging.canDefer) return null;
@@ -365,29 +402,55 @@
       return { node: next || section, lane, before: next?.dataset.dlId || null };
     }
 
-    board.addEventListener("dragover", (event) => {
-      const section = event.target.closest("[data-dl-lane]");
-      if (!dragging || !section) return;
-      const target = destination(section, event);
-      showDrop(target);
-      if (!target) return;
+    function trackPointer(event) {
+      showDrop(destination(event));
+      cancelAnimationFrame(scrollFrame);
+      const { clientX, clientY } = event;
+      if (clientX < 0 || clientX >= window.innerWidth || clientY < 0 || clientY >= window.innerHeight) return;
+      const edge = 48;
+      const speed = clientY < edge ? (clientY - edge) / 4 : Math.max(0, clientY - window.innerHeight + edge) / 4;
+      if (Math.abs(speed) < 1) return;
+      scrollFrame = requestAnimationFrame(() => {
+        const previous = window.scrollY;
+        window.scrollBy({ top: speed, behavior: "instant" });
+        if (window.scrollY !== previous) trackPointer(event);
+      });
+    }
+
+    window.addEventListener("pointermove", (event) => {
+      if (press?.pointerId !== event.pointerId) return;
+      if (!dragging) {
+        if (Math.hypot(event.clientX - press.x, event.clientY - press.y) < 6) return;
+        const { node } = press;
+        const id = node.dataset.dlId;
+        const item = [state.active, ...state.next, ...state.later].find((row) => row?.id === id);
+        dragging = { id, node, canDefer: item?.can_defer !== false };
+        board.setPointerCapture(event.pointerId);
+        node.classList.add("dls-dragging");
+        chart(state.traffic?.samples, state.active?.title || "");
+      }
       event.preventDefault();
-      event.dataTransfer.dropEffect = "move";
+      trackPointer(event);
     });
-    board.addEventListener("dragleave", (event) => {
-      const section = event.target.closest("[data-dl-lane]");
-      if (section && !section.contains(event.relatedTarget)) showDrop(null);
-    });
-    board.addEventListener("drop", (event) => {
-      const section = event.target.closest("[data-dl-lane]");
-      if (!dragging || !section) return;
-      const target = destination(section, event);
-      if (!target) return;
-      event.preventDefault();
-      move(dragging.id, target.lane, target.before, undefined, dragging.revision);
+    window.addEventListener("pointerup", (event) => {
+      if (press?.pointerId !== event.pointerId) return;
+      if (dragging) {
+        const target = destination(event);
+        if (target) move(dragging.id, target.lane, target.before);
+      }
       endDrag();
     });
-    board.addEventListener("dragend", () => endDrag());
+    function cancelPointer(event) {
+      if (press?.pointerId === event.pointerId) endDrag();
+    }
+    window.addEventListener("pointercancel", cancelPointer);
+    board.addEventListener("lostpointercapture", (event) => {
+      if (event.target === board) cancelPointer(event);
+    });
+    window.addEventListener("blur", () => endDrag());
+    window.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && press) endDrag();
+    });
     board.addEventListener("keydown", (event) => {
       if (!event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key) || !event.target.matches(".dls-row")) return;
       const row = event.target;

@@ -511,6 +511,21 @@ def deactivate_promoted_exact_match(
             if value and not same_bytes(raw):
                 continue
             removable.append(p)
+        if value and promoted_key and removable:
+            # The verified duplicate can carry user tags or another site's set.
+            # Keep those with the FOUND card while its newly confirmed source takes precedence.
+            from core.database.storage import merge_card_metadata
+            with db(settings, write=True) as con:
+                keep = con.execute("SELECT id FROM images WHERE path=? AND +deleted=0 AND hash_md5 IN (?,?)",
+                                   (promoted_key, value, value.upper())).fetchone()
+                if keep:
+                    for p in removable:
+                        old = con.execute(
+                            "SELECT id FROM images WHERE path=? AND +deleted=0 AND hash_md5 IN (?,?) "
+                            "AND bucket IN ('no_match','downloaded_no_match')", (str(p), value, value.upper()),
+                        ).fetchone()
+                        if old:
+                            merge_card_metadata(con, keep[0], old[0])
         for p in removable:
             try:
                 if unlink_managed(settings, p, operation="nomatch.promote_cleanup"):
@@ -636,3 +651,54 @@ def deactivate_for_paths(paths, *, settings: dict | None = None) -> int:
             )
             changed += int(cur.rowcount or 0)
     return changed
+
+def promote_verified_nomatches(settings, after_id=0, stop_check=None):
+    """Revisit a bounded slice of older Брак cards that already have an exact site's MD5 result."""
+    from core.database.connection import db
+    from core.media_utils import file_md5
+    from core.parser.models import Match, Post
+    from core.parser.persist import save_found
+    from core.parser.util import post_id_from_url
+
+    eligible = """
+        FROM images i JOIN no_match_items n ON n.media_path=i.path
+        WHERE n.active=1 AND n.reason IN ('no_match','source_only','legacy_cache')
+          AND COALESCE(n.manual_url,'')='' AND COALESCE(n.visual_model,'')<>'manual'
+          AND i.deleted=0 AND i.bucket IN ('no_match','downloaded_no_match') AND i.is_video=0
+          AND length(i.hash_md5)=32 AND EXISTS (
+              SELECT 1 FROM image_source_tags t WHERE t.image_id=i.id AND t.acquisition='md5')"""
+    with db(settings, readonly=True) as con:
+        rows = con.execute("SELECT DISTINCT i.id,i.path,i.hash_md5,n.original_path " + eligible +
+                           " AND i.id>? ORDER BY i.id LIMIT 16", (after_id,)).fetchall()
+    for image_id, path, md5, original in rows:
+        if stop_check and stop_check():
+            return after_id
+        after_id = image_id
+        file = Path(path)
+        try:
+            if file_md5(file) != md5:
+                continue
+        except OSError:
+            continue
+
+        def evidence():
+            with db(settings, readonly=True) as con:
+                if not con.execute("SELECT 1 " + eligible + " AND i.id=? AND i.path=? AND i.hash_md5=?",
+                                   (image_id, path, md5)).fetchone():
+                    return []
+                return [tuple(row) for row in con.execute(
+                    "SELECT s.url,s.host,t.category,g.name FROM image_source_tags t JOIN sources s ON s.id=t.source_id "
+                    "JOIN tags g ON g.id=t.tag_id WHERE t.image_id=? AND t.acquisition='md5' ORDER BY s.id,g.id",
+                    (image_id,))]
+        saved = evidence()
+        posts = {}
+        for url, host, category, tag in saved:
+            post_id = post_id_from_url(url)
+            if post_id:
+                if url not in posts:
+                    posts[url] = Post(host, host, post_id, url, md5=md5, groups={})
+                posts[url].groups.setdefault(category or "general", []).append(tag)
+        if posts:
+            save_found(settings, file, [Match(post, method="md5", verified="md5") for post in posts.values()],
+                       md5=md5, original_path=original, still=lambda: evidence() == saved)
+    return after_id if len(rows) == 16 else 0

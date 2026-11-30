@@ -31,6 +31,7 @@ import re
 import threading
 import time
 from pathlib import Path
+from core.file_safety import replace_retrying
 
 _LOG = logging.getLogger("local_booru.covers")
 
@@ -318,7 +319,7 @@ def own_store(data: bytes, ext: str) -> str:
         folder.mkdir(parents=True, exist_ok=True)
         tmp = folder / f".{name}.{os.getpid()}.part"
         tmp.write_bytes(data)
-        os.replace(tmp, path)
+        replace_retrying(tmp, path)
     return name
 
 

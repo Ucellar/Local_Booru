@@ -181,12 +181,12 @@ def parser_page(req: Request) -> Response:
     manga_n = parser_manga.total(s)
     # the run going now: the page comes as it will be a moment later, when its script has asked (no jump of the top)
     job = jobs.current()
-    live = job is not None and job.status in {"starting", "running", "paused", "stopping"}
+    live = job is not None and job.status in {"waiting", "starting", "running", "paused", "stopping"}
     if job is not None and not live:                # the run of this start of the program: its result, not the note's
         last = None
         said = ""
     when_idle = " hidden" if live else ""
-    state_word = {"starting": "Запускается", "running": "Идёт", "paused": "Пауза",
+    state_word = {"waiting": "В очереди", "starting": "Запускается", "running": "Идёт", "paused": "Пауза",
                   "stopping": "Останавливается"}.get(job.status if live else "", "Не запущен")
     state_cls = "" if live and job.status != "paused" else " paused" if live else " idle"
 
@@ -343,10 +343,10 @@ def parser_page(req: Request) -> Response:
 # ── the parser API ─────────────────────────────────────────────────────────
 def parser_state(req: Request) -> Response:
     from core.parser import jobs
-    job = jobs.current()
+    job, busy = jobs.page_state()
     if job is None:
-        busy = jobs.owner()
         return Response.json({"ok": True, "status": "busy" if busy else "idle", "owner": busy,
+                              "can_queue": jobs.is_manga_cleanup(busy), "busy_text": jobs.busy_text(busy) if busy else "",
                               "last": jobs.last_run()})         # (v5.44.160) the run before this start of the program
     snap = job.snapshot(after=req.int_arg("after", 0, lo=0))
     snap["ok"] = True
@@ -375,7 +375,7 @@ def parser_start(req: Request) -> Response:
         job = jobs.start(s, label="Парсер: " + Path(root).name, kind="run")
     except jobs.ParserBusy as exc:
         return _busy(exc)
-    return Response.json({"ok": True, "id": job.id})
+    return Response.json({"ok": True, "id": job.id, "waiting": job.status == "waiting"})
 
 
 def parser_site_again(req: Request) -> Response:
@@ -396,7 +396,7 @@ def parser_site_again(req: Request) -> Response:
 def parser_control(req: Request) -> Response:
     from core.parser import jobs
     job = jobs.current()
-    if job is None or job.status not in {"running", "paused", "starting"}:
+    if job is None or job.status not in {"waiting", "running", "paused", "starting"}:
         return Response.json({"ok": False, "error": "Парсер сейчас не работает"}, 409)
     getattr(job, req.params["what"])()
     return Response.json({"ok": True, "status": job.status})

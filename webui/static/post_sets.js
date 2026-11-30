@@ -18,7 +18,12 @@
   const edit = box.querySelector(".post-set-edit");          // none in a lone card's box
   const tools = box.querySelector(".post-set-tools");
   const strip = box.querySelector(".post-set-thumbs");
+  const download = box.querySelector(".post-set-download");
+  const stop = box.querySelector(".post-set-stop");
+  const downloadStatus = box.querySelector(".post-set-download-status");
+  let family = "";
   const lone = box.dataset.lone === "1";
+  const phone = box.dataset.phone === "1";
   const EDITING = "lb_set_editing";             // «изменить» stays on over the pages of this window
 
   const relayout = () => window.dispatchEvent(new Event("resize"));   // the picture under the box is fitted again
@@ -41,7 +46,7 @@
     relayout();
   }
 
-  toggle.addEventListener("click", () => {
+  if (toggle) toggle.addEventListener("click", () => {
     const hide = !box.classList.contains("collapsed");
     if (hide && box.classList.contains("editing")) setEditing(false);
     setHidden(hide);
@@ -93,7 +98,7 @@
       note.textContent = "";
     }
     if (!data || !data.ok) return;
-    if (lone && (data.tiles || []).length) box.hidden = false;      // the family the site has: now there is a box
+    if ((lone || phone) && ((data.tiles || []).length || (phone && data.note))) box.hidden = false;
     for (const tile of data.tiles || []) {
       if (strip.querySelector(`.post-set-item[data-remote="${CSS.escape(tile.key)}"]`)) continue;
       const holder = document.createElement("div");
@@ -107,12 +112,77 @@
       note.textContent = " · нет в библиотеке: " + data.missing + " (api)";
       note.title = "Части этой сборки, которых нет в библиотеке, — превью с сайта " + (data.site || "") + " через его API";
       note.hidden = false;
+      if (data.downloadable < data.missing) note.textContent += ` · без оригинала: ${data.missing - data.downloadable}`;
     } else if (note && data.note) {
-      note.textContent = "";
+      note.textContent = " · " + data.note;
       note.title = data.note;
+      note.hidden = false;
+    }
+    family = data.family || "";
+    if (download && family) {
+      download.hidden = !data.downloadable;
+      if (data.batch) followBatch(data.batch);
     }
     place();
     relayout();
+  }
+
+  async function readBatch() {
+    const response = await fetch("/api/sets/remote/batch?f=" + encodeURIComponent(family), { credentials: "same-origin" });
+    return response.json();
+  }
+
+  async function followBatch(batch) {
+    download.disabled = true;
+    let retries = 0;
+    try {
+      while (batch.ok) {
+        const active = batch.status === "running" || batch.status === "stopping";
+        stop.hidden = !active;
+        stop.disabled = batch.status === "stopping";
+        const state = { running: "Скачиваю", stopping: "Останавливаю после текущего файла", cancelled: "Остановлено", done: "Готово" };
+        downloadStatus.textContent = `${state[batch.status]} · скачано ${batch.downloaded} из ${batch.total}`
+          + (batch.skipped ? ` · уже в библиотеке ${batch.skipped}` : "")
+          + (batch.failed ? ` · ошибок ${batch.failed}` : "");
+        if (batch.errors.length) downloadStatus.append(" · " + batch.errors.join("; "));
+        if (!active) break;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        try {
+          batch = await readBatch();
+          retries = 0;
+        } catch (error) {
+          if (++retries >= 5) throw error;
+        }
+      }
+      if (!batch.ok) throw new Error(batch.error || "Нет такой загрузки");
+    } catch (error) {
+      downloadStatus.textContent = error.message;
+    } finally {
+      stop.hidden = true;
+      download.disabled = false;
+    }
+  }
+
+  if (download) {
+    download.addEventListener("click", async () => {
+      download.disabled = true;
+      downloadStatus.textContent = "Собираю список частей…";
+      try {
+        await followBatch(await LB.postJson("/api/sets/remote/download-all", { f: family }));
+      } catch (error) {
+        downloadStatus.textContent = error.message;
+        download.disabled = false;
+      }
+    });
+    stop.addEventListener("click", async () => {
+      stop.disabled = true;
+      try {
+        await LB.postJson("/api/sets/remote/batch/stop", { f: family });
+      } catch (error) {
+        downloadStatus.textContent = error.message;
+        stop.disabled = false;
+      }
+    });
   }
   remoteParts();
 

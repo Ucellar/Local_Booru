@@ -74,9 +74,18 @@ def store_domain_credentials(settings: dict | None, *, domain: str, cookies: lis
         if not isinstance(cookie, dict):
             continue
         cdom = str(cookie.get("domain") or domain).lower().lstrip(".")
-        if not (cdom == domain or domain.endswith("." + cdom) or cdom.endswith("." + domain)):
+        if cdom != domain and (cookie.get("hostOnly") or not domain.endswith("." + cdom)):
+            continue
+        if not isinstance(cookie.get("name"), str) or not cookie["name"].strip():
+            continue
+        if not isinstance(cookie.get("value"), str) or not cookie["value"]:
+            continue
+        expiry = cookie.get("expirationDate")
+        if expiry is not None and (type(expiry) not in (float, int) or not expiry > time.time()):
             continue
         clean.append({k: cookie.get(k) for k in ("name", "value", "domain", "hostOnly", "path", "secure", "httpOnly", "sameSite", "expirationDate") if k in cookie})
+    if not clean:
+        raise ValueError("no_usable_cookies")
     blob = protect_payload({"domain": domain, "cookies": clean, "revision": time.time_ns()})
     now = int(time.time())
     with db(settings, write=True) as con:
@@ -84,7 +93,7 @@ def store_domain_credentials(settings: dict | None, *, domain: str, cookies: lis
             """INSERT INTO domain_session_credentials(domain,protected_blob,user_agent,cookie_count,received_at,last_verified_at,last_error,revoked_at)
                VALUES(?,?,?,?,?,0,'',0)
                ON CONFLICT(domain) DO UPDATE SET protected_blob=excluded.protected_blob,user_agent=excluded.user_agent,
-                 cookie_count=excluded.cookie_count,received_at=excluded.received_at,last_error='',revoked_at=0""",
+                 cookie_count=excluded.cookie_count,received_at=excluded.received_at,last_verified_at=0,last_error='',revoked_at=0""",
             (domain, blob, str(user_agent or "")[:1000], len(clean), now),
         )
     return {"ok": True, "domain": domain, "cookie_count": len(clean), "received_at": now}

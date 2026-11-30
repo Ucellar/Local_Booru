@@ -1,6 +1,8 @@
 """Moebooru API: yande.re, konachan.com, konachan.net."""
 from __future__ import annotations
 
+from urllib.parse import urlencode
+
 from core.parser.models import Post
 from core.parser.sites.base import Site
 from core.parser.util import norm_md5, post_dicts
@@ -55,6 +57,18 @@ class MoebooruSite(Site):
         return [p for p in (self.parse(raw, types) for raw, types in self._query(query, limit, soft=True)) if p and p.tags]
 
     can_search_tags = True
+
+    def browser_search_path(self, query: str, page: int, limit: int) -> str | None:
+        return "/post.json?" + urlencode({"tags": query, "limit": max(1, min(self.tag_page_max, int(limit))),
+                                          "page": int(page) + 1})
+
+    def browser_posts(self, data) -> list:
+        return post_dicts(data, keys=("posts",))
+
+    login_path = "/user/login"
+
+    def browser_page_path(self, query: str) -> str:
+        return "/post?" + urlencode({"tags": query})
 
     def search_tags(self, query: str, page: int = 0, limit: int = 40) -> list:
         rows = self._query(query, max(1, min(self.tag_page_max, limit)), page=page)

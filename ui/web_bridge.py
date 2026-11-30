@@ -13,6 +13,7 @@ the program's own video player stays the main window's (the server refuses it fo
 """
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -24,8 +25,9 @@ _LOG = logging.getLogger("local_booru.webui")
 
 ACTIONS = ("choose_manga_folder", "choose_parser_folder", "choose_path", "open_settings", "play_video", "copy_file",
            "drag_file", "tag_color", "export_results", "fullscreen", "save_settings", "import_profile",
-           "choose_archive", "video", "choose_video_folder", "fetch_page", "video_screen", "open_card",
-           "choose_move_target", "restart_app", "fetch_bytes", "share_cookies", "look")
+           "choose_archive", "video", "choose_video_folder", "fetch_page", "video_screen", "open_card", "open_path",
+           "choose_move_target", "restart_app", "fetch_bytes", "share_cookies", "look", "video_player_buttons", "grab_site_window",
+           "video_under")
 # Settings the pages may change (webui/settings_store.py; /api/app/save-settings from a page is refused).
 from webui.settings_store import PAGE_KEYS as SETTINGS_FROM_PAGES, PATH_KEYS
 from webui.service import begin_call
@@ -49,6 +51,9 @@ class AppBridge(QObject):
         """Ask the program to do ``name``; returns False for an unknown request (nothing is done)."""
         if name not in ACTIONS:
             return False
+        if name in ("video_player_buttons", "grab_site_window") and not (isinstance(payload, dict)
+                and isinstance(payload.get("done"), threading.Event) and callable(payload.get("stopped"))):
+            return False  # This action is for a waiting download task, never a JSON request from a web page.
         self._requested.emit(name, payload or {})
         return True
 
@@ -130,6 +135,54 @@ class AppBridge(QObject):
                           manual_label=str(payload.get("manual_label") or "") if manual else "")
         fetch.start()
 
+    def _do_video_player_buttons(self, payload) -> None:
+        if not begin_call(payload):
+            return
+        from ui.video_player_buttons import PlayerButtons
+        fetch = PlayerButtons(payload["url"], payload["box"], payload["done"], payload["stopped"], self)
+        fetch.start()
+
+    def _do_grab_site_window(self, payload) -> None:
+        """(v5.44.210) The grabber's site in a window of its own (``ui/grab_site_session.py``): the person passes the
+        site's check there or signs in; the window gives the waiting search the site's cookies and the browser's agent."""
+        if not begin_call(payload):
+            return
+        try:
+            if payload["stopped"]():
+                payload["box"]["error"] = "Поиск отменён"
+                payload["done"].set()
+                return
+            from ui.grab_site_session import open_window
+            open_window(payload, profile=getattr(self.page, "_profile", None), search_again=self._grab_search_again)
+        except Exception:
+            payload["box"]["error"] = "Не удалось открыть окно сайта"
+            payload["done"].set()
+            raise
+
+    def _grab_search_again(self, tab: str, search_id: str, host: str) -> None:
+        """«Искать с этим входом» of a site's window with no question waiting (the person signed in after the check):
+        the grabber's page that opened the window asks the site again (``webui/static/grab.js``)."""
+        from webui import service
+        server = service.running()
+        if server is None:
+            return
+        source = self._page_of({"tab": tab})
+        # The generic lookup falls back to the main window if the tab has closed: then nobody is told.
+        if tab and getattr(source, "mark", None) != tab:
+            return
+        view = source.view
+        if view is None:
+            return
+        current, base = view.url(), QUrl(server.base_url)
+        if (current.userInfo() or current.scheme() != base.scheme() or current.authority() != base.authority()
+                or current.path(QUrl.ComponentFormattingOption.FullyEncoded) != "/grab"):
+            return
+        origin = json.dumps(server.base_url)
+        detail = json.dumps({"search": search_id, "host": host})
+        view.page().runJavaScript(
+            f"if (location.origin === {origin} && location.pathname === '/grab') "
+            f"window.dispatchEvent(new CustomEvent('lb-grab-site-pass', {{detail: {detail}}}));")
+
     def _do_fetch_bytes(self, payload) -> None:
         """(v5.44.132) The browser's own request of a page or a picture of a site whose check lets in nothing but the
         browser itself (``core/site_browser.fetch_bytes`` → ``ui/page_fetch.BytesFetch``): the answer's status, type and
@@ -143,7 +196,8 @@ class AppBridge(QObject):
             payload["done"].set()
             return
         fetch = BytesFetch(profile, str(payload.get("url") or ""), payload["box"], payload["done"], parent=self,
-                           referer=str(payload.get("referer") or ""), limit=int(payload.get("limit") or 0))
+                           referer=str(payload.get("referer") or ""), limit=int(payload.get("limit") or 0),
+                           headers=payload.get("headers") if isinstance(payload.get("done"), threading.Event) else None)
         fetch.start()
 
     def _do_share_cookies(self, payload) -> None:
@@ -328,6 +382,27 @@ class AppBridge(QObject):
             if done is not None:
                 done.set()
 
+    def _do_open_path(self, payload) -> None:
+        """(v5.44.223) A link an AI gave the owner (``core/mcp_server`` «/show/…») clicked: that page of the program —
+        a card, a manga or manhwa (at a page), a series — in the main window, the window in front.  Only those pages."""
+        from PySide6.QtCore import Qt
+        from core.mcp_server import PROGRAM_PAGES
+        try:
+            path = str((payload or {}).get("path") or "")
+            if not PROGRAM_PAGES.fullmatch(path) or not begin_call(payload):
+                return
+            self.page.open_path(path)
+            window = self.mw
+            if window.isMinimized():
+                window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMinimized)
+            window.show()
+            window.raise_()
+            window.activateWindow()
+        finally:
+            done = payload.get("done") if isinstance(payload, dict) else None
+            if done is not None:
+                done.set()
+
     def _do_play_video(self, payload) -> None:
         if self._page_of(payload) is not self.page:   # (v5.44.117) the program's player is the main window's (the
             _LOG.info("the window's player is not asked from a tab")    # server said so to the page already)
@@ -451,4 +526,11 @@ class AppBridge(QObject):
     def _do_video_screen(self, payload) -> None:
         """⛶ of the page's player: the window full screen for it, or back — (v5.44.117) the window of the page that
         asked (a tab's — the window of tabs; the main window as it was)."""
-        self._page_of(payload).video_screen(bool(payload.get("on")))
+        self._page_of(payload).video_screen(bool(payload.get("on")), own=bool(payload.get("own")))
+
+    def _do_video_under(self, payload) -> None:
+        """(v5.44.224) The page has drawn itself with its own picture of the player again (the whole screen was
+        left): the window takes away the surface it drew the picture on (``ui/video_under.py``)."""
+        drawn = getattr(self._page_of(payload), "under_drawn", None)
+        if drawn is not None:
+            drawn()

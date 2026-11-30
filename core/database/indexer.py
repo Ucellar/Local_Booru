@@ -8,6 +8,7 @@ import time
 from .connection import db
 from core.media_utils import (
     MEDIA_EXTS,
+    SOURCE_MEDIA_EXTS,
     VIDEO_EXTS,
     file_md5,
     image_size,
@@ -277,7 +278,8 @@ def index_library(settings, force=False, progress=None, stop_check=None, compute
             progress(indexed, skipped)
 
     with db(settings, readonly=True) as reader:
-        for path in iter_media_files(roots, stop_check=stop_check):
+        extensions = SOURCE_MEDIA_EXTS if settings.get("gallery_source") == "original" else MEDIA_EXTS
+        for path in iter_media_files(roots, stop_check=stop_check, extensions=extensions):
             scanned += 1
             try:
                 st = path.stat()

@@ -176,9 +176,10 @@ def queries(title: Title) -> list[str]:
 class AniLiberty:
     """Its public API (``<site>/api/v1``)."""
 
-    def __init__(self, site: str = DEFAULT_SITE):
+    def __init__(self, site: str = DEFAULT_SITE, *, session=None):
         self.site = site_address(site)
-        self._session = None
+        self._session = session
+        self._selected_mirror = session is not None
 
     def _get(self, path: str, params: dict | None = None):
         """The JSON of an answer; None for «there is no such» (404)."""
@@ -199,6 +200,14 @@ class AniLiberty:
         except requests.RequestException as exc:
             raise SourceError(f"{NAME} не ответил: {sanitize_text(str(exc))[:200]}") from exc
         text = bytes(body).decode("utf-8", "replace")
+        if self._selected_mirror:
+            from core.video_embed_http import uses_proxy
+            from core.video_region_reason import regional_reason
+            reason = regional_reason(text, status, ctype)
+            if reason:
+                error = SourceError(reason)
+                error.failure_region = (reason, answer.url, uses_proxy(self._session, answer.url, response=answer))
+                raise error
         if status == 429:
             raise SourceError(f"{NAME} просит подождать (слишком много запросов) — попробуйте через минуту")
         if "json" not in ctype and text.lstrip()[:1] not in ("{", "["):
@@ -256,7 +265,7 @@ def verdict(title: Title, release: dict) -> str:
     theirs = ids_of(release)
     shared = [k for k in ("shikimori", "mal") if k in theirs and k in title.ids]
     if shared:
-        return "same" if any(theirs[k] == title.ids[k] for k in shared) else "other"
+        return "same" if all(theirs[k] == title.ids[k] for k in shared) else "other"
     ours = {norm(n) for n in title.names} - {""}
     if not ours & {norm(n) for n in names_of(release)}:
         return ""
@@ -427,7 +436,7 @@ def _found(page, meta: dict, release: dict, site: str, how: str, root: Path, *, 
     total = release.get("episodes_total")
     ongoing = bool(release.get("is_ongoing"))
     say(f"Серий у {NAME}: {count}" + (f" из {total}" if isinstance(total, int) and total > count else "")
-        + (" — тайтл ещё выходит: новые серии докачаются следующим «Найти видео» → «Скачать»" if ongoing else ""))
+        + (" — тайтл ещё выходит" if ongoing else ""))
     source = {"site": NAME, "dub": DUB, "title": (names_of(release) or [""])[0], "what": describe(release),
               "how": how, "exact": exact, "about": about, "episodes": count,
               "total": total if isinstance(total, int) else 0, "ongoing": ongoing}
@@ -512,5 +521,16 @@ def _by_alias(api: AniLiberty, alias: str, root: Path, *, say, stop) -> video_do
     page = release_page(release, api.site)
     meta = video_meta.parse_page(page.html, page.url)
     say(f"{NAME}: {describe(release)}")
-    return _found(page, meta, release, api.site, _how_words("", Title(), release), root, exact=True, about="site",
-                  say=say, stop=stop)
+    found = _found(page, meta, release, api.site, _how_words("", Title(), release), root, exact=True, about="site",
+                   say=say, stop=stop)
+    ongoing = release.get("is_ongoing")
+    production = release.get("is_in_production")
+    if ongoing is True or production is True:
+        status = "ongoing"
+    elif ongoing is False and production is False:
+        status = "finished"
+    else:
+        status = ""
+    found.sources[0].update(follow_source="aniliberty", follow_status=status,
+                            follow_total=found.sources[0]["total"])
+    return found

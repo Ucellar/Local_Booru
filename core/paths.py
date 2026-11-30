@@ -51,7 +51,15 @@ def app_install_dir() -> Path:
 
     The workspace pointer belongs here, not in the user's Documents folder.
     Tests may redirect it with LOCAL_BOORU_WORKSPACE_FILE.
+
+    (v5.44.213) ``LOCAL_BOORU_INSTALL_DIR`` — a check's own place for it.  A check that starts the program with no
+    pointer and no LOCAL_BOORU_DATA_DIR (as a first start in «Документах») otherwise gets the archive lying beside
+    the program folder (:func:`_near_program_archive_root`): on the test machine, the copy of the owner's archive on
+    the same desktop — its base was written over (24.11.2026).
     """
+    override = os.environ.get("LOCAL_BOORU_INSTALL_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parents[1]
@@ -71,6 +79,10 @@ def legacy_data_dir() -> Path:
 
 def _bootstrap_settings_file() -> Path:
     """Pre-v135 full configuration file; read only for migration/legacy mode."""
+    override = os.environ.get("LOCAL_BOORU_DATA_DIR", "").strip()
+    if override and _resolved(override) != legacy_data_dir().resolve():
+        # A private run has no legacy Documents settings to import or retire.
+        return _resolved(override) / "config" / "app_settings.json"
     return legacy_data_dir() / "settings" / "app_settings.json"
 
 
@@ -79,6 +91,9 @@ def workspace_pointer_file() -> Path:
     override = os.environ.get("LOCAL_BOORU_WORKSPACE_FILE", "").strip()
     if override:
         return Path(override).expanduser().resolve()
+    data = os.environ.get("LOCAL_BOORU_DATA_DIR", "").strip()
+    if data:
+        return _resolved(data) / WORKSPACE_POINTER_NAME
     return app_install_dir() / WORKSPACE_POINTER_NAME
 
 
@@ -91,10 +106,20 @@ def stable_workspace_pointer_file() -> Path:
     override = os.environ.get("LOCAL_BOORU_GLOBAL_WORKSPACE_FILE", "").strip()
     if override:
         return Path(override).expanduser().resolve()
+    data = os.environ.get("LOCAL_BOORU_DATA_DIR", "").strip()
+    if data:
+        return _resolved(data) / GLOBAL_WORKSPACE_POINTER_NAME
     local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
     if local_app_data:
         return _resolved(Path(local_app_data) / APP_NAME / GLOBAL_WORKSPACE_POINTER_NAME)
     return _resolved(Path.home() / ".local" / "share" / APP_NAME / GLOBAL_WORKSPACE_POINTER_NAME)
+
+
+def _replace_state(tmp: Path, target: Path) -> None:
+    """(v5.44.204) A pointer swapped in, waiting a little while Windows holds it (core.file_safety.replace_retrying;
+    imported here only when written: this module is read before the rest of the program)."""
+    from core.file_safety import replace_retrying
+    replace_retrying(tmp, target)
 
 
 def _workspace_pointer_files() -> list[Path]:
@@ -152,7 +177,7 @@ def _read_pointer_settings_root(pointer: Path) -> Path | None:
         if not pointer.exists():
             return None
         data = json.loads(pointer.read_text(encoding="utf-8"))
-        if data.get("format") not in (None, WORKSPACE_POINTER_FORMAT):
+        if not isinstance(data, dict) or data.get("format") not in (None, WORKSPACE_POINTER_FORMAT):
             return None
         explicit = str(data.get("settings_dir", "") or "").strip()
         if explicit:
@@ -191,7 +216,7 @@ def _pointer_targets() -> list[Path]:
             if not pointer.exists():
                 continue
             data = json.loads(pointer.read_text(encoding="utf-8"))
-            if data.get("format") not in (None, WORKSPACE_POINTER_FORMAT):
+            if not isinstance(data, dict) or data.get("format") not in (None, WORKSPACE_POINTER_FORMAT):
                 continue
             explicit = str(data.get("settings_dir", "") or "").strip()
             archive = str(data.get("archive_root", "") or "").strip()
@@ -352,7 +377,7 @@ def write_workspace_pointer(settings_root: str | Path) -> Path:
         pointer.parent.mkdir(parents=True, exist_ok=True)
         tmp = pointer.with_suffix(pointer.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(pointer)
+        _replace_state(tmp, pointer)
         if written is None:
             written = pointer
     return written or workspace_pointer_file()

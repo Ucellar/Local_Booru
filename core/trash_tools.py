@@ -32,6 +32,7 @@ LABELS = {
     # cards were found by is the reason's «what» (``tag_or_source``)
     "gallery_selected": "выбрано в галерее",
     "gallery_found": "все найденные по поиску",
+    "mcp_delete": "удалено ИИ через MCP",                  # (v5.44.221) core/mcp_tools.py ``card_to_trash``
     "unknown": "неизвестно (старая версия программы)",
 }
 # (v5.44.118) a reason in a word or two — the corner of a tile of the phone's «Корзина» (the sketch E: «вручную»,
@@ -43,7 +44,7 @@ SHORT = {
     "delete_by_buckets": "сброс", "subscription_visual_duplicate": "подписка", "subscription_session_cleanup": "подписка",
     "downloader_exact_duplicate": "авто", "downloader_exact_copy": "авто", "downloader_manual_duplicate": "авто",
     "downloader_blocklist_cleanup": "авто", "reimport_deleted_rejected": "авто", "restore_exact_duplicate_cleanup": "авто",
-    "exact_md5_auto_normalized": "авто",
+    "exact_md5_auto_normalized": "авто", "mcp_delete": "ИИ",
 }
 
 # SQL (on ``images i``) of why a trashed card is there: the newest line of ``delete_log`` for its file, or

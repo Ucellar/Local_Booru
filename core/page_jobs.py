@@ -49,7 +49,8 @@ class TaskBusy(RuntimeError):
 
 
 class PageTask:
-    def __init__(self, kind: str, label: str, fn: Callable, *, stoppable: bool = True, about=None):
+    def __init__(self, kind: str, label: str, fn: Callable, *, stoppable: bool = True, about=None,
+                 background: bool = False):
         global _SEQ
         with _LOCK:
             _SEQ += 1
@@ -59,6 +60,9 @@ class PageTask:
         self.fn = fn
         self.stoppable = bool(stoppable)
         self.about = about                # what the task works on (a card number…), for the page that shows it
+        # (v5.44.216) the program's own work (the round of new chapters), not a download asked for: the queue of
+        # «Загрузки» does not wait for it (``download_scheduler``)
+        self.background = bool(background)
         self.status = "starting"          # starting → running → stopping → done / failed / stopped
         self.started_at = time.time()
         self.finished_at = 0.0
@@ -168,13 +172,14 @@ class _ExitJoin:
 
 
 def start(kind: str, label: str, fn: Callable, *, stoppable: bool = True, about=None,
-          replace: bool = False, many: bool = False) -> PageTask:
+          replace: bool = False, many: bool = False, background: bool = False) -> PageTask:
     """Start a task of ``kind`` (raises :class:`TaskBusy` while one of that kind is going); (v5.44.93) ``replace`` —
     the one going is asked to stop and this one starts at once (a search: the last one asked is the one wanted; the
     old one ends on its own, its result is nobody's); (v5.44.117) ``many`` — one of several tasks of ``kind`` going at
-    once (never busy: the caller keeps it by its id and decides how many may go)."""
+    once (never busy: the caller keeps it by its id and decides how many may go); (v5.44.216) ``background`` — the
+    program's own work (:attr:`PageTask.background`)."""
     global _EXIT_HOOKED
-    task = PageTask(kind, label, fn, stoppable=stoppable, about=about)
+    task = PageTask(kind, label, fn, stoppable=stoppable, about=about, background=background)
     with _LOCK:
         if many:
             going = _MANY.setdefault(kind, {})

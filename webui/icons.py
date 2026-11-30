@@ -26,3 +26,6 @@ FULL = _svg('<path d="M4 9V4h5"/><path d="M15 4h5v5"/><path d="M20 15v5h-5"/><pa
 UNFULL = _svg('<path d="M9 4v5H4"/><path d="M20 9h-5V4"/><path d="M15 20v-5h5"/><path d="M4 15h5v5"/>', "i-unfull")
 NEXT = _svg('<path d="M5 5v14l10-7z"/><path d="M19 5v14"/>', "i-next")
 PREV = _svg('<path d="M19 5v14L9 12z"/><path d="M5 5v14"/>', "i-prev")       # (v5.44.122) the episode before
+# (v5.44.214) the player's settings (its voice-overs and subtitles), as Kodik's ⚙
+SETTINGS = _svg('<path d="M4 7h9"/><path d="M17 7h3"/><circle cx="15" cy="7" r="2"/>'
+                '<path d="M4 17h3"/><path d="M11 17h9"/><circle cx="9" cy="17" r="2"/>', "i-settings")

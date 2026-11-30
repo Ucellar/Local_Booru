@@ -1,68 +1,371 @@
-/* Steam: compact library navigation and flat, full-width sections. */
+/* Steam (v5.44.188; the whole look — v5.44.207): the program as the library of the game client.  A near-black header
+   with the menu in capitals and the page's item underlined in blue; the page dark blue, lit from the top; the tags in
+   a library column along the left edge, their kinds as small capital headings; tiles and covers lift and light blue
+   under the cursor; the main action of a title («Читать», «Смотреть», «Продолжить») green as «Играть», the other
+   actions blue, the quiet buttons the client's pale blue.  The header and the strip of sections stay dark on the light
+   side too (their own tokens); the light side changes tokens only (ловушка 82).  «Загрузки» — their own layout (downloads-steam.css).  Only the client's colours and
+   shapes: no logo, no picture of it. */
 :root {
-  --bg: #22262f;
-  --panel: #292f39;
-  --panel-2: #343d4a;
-  --border: #424c5a;
-  --text: #eef3f8;
-  --muted: #adbcca;
-  --link: #83cfff;
-  --link-hover: #c3e8ff;
-  --accent: #55b8ff;
-  --accent-ink: #0a2135;
-  --bar-bg: #171d25;
-  --bar-ink: #dce6f0;
-  --bar-active-bg: #171d25;
-  --bar-active-ink: #76c9ff;
-  --thumb-bg: #1a2028;
-  --thumb-ring: #55b8ff;
-  --danger: #ff9d9d;
-  --focus: #82cfff;
-  --shadow: 0 8px 28px rgba(0, 0, 0, 0.43);
+  --bg: #1b2838;
+  --panel: #16202d;
+  --panel-2: #233c51;
+  --border: #2a3f5a;
+  --text: #c7d5e0;
+  --muted: #8f98a0;
+  --link: #66c0f4;
+  --link-hover: #ffffff;
+  --accent: #1a75d1;
+  --accent-ink: #ffffff;
+  --accent-text: #66c0f4;
+  --bar-bg: #171a21;
+  --bar-ink: #dcdedf;
+  --bar-active-bg: #171a21;
+  --bar-active-ink: #1a9fff;
+  --thumb-bg: #0e141b;
+  --thumb-ring: #1a9fff;
+  --field-bg: #101822;
+  --danger: #ff8a80;
+  --focus: #1a9fff;
+  --good: #5ba32b;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
 
   --tag-artist: #f0ac95;
-  --tag-character: #a7d58a;
-  --tag-copyright: #dab1ff;
-  --tag-general: #a6d3f3;
-  --tag-meta: #f4cf8a;
+  --tag-character: #a4d07a;
+  --tag-copyright: #d3a8ff;
+  --tag-general: #8fc8ef;
+  --tag-meta: #e8c77e;
   --tag-species: #f6b59e;
-  --tag-lore: #94dbce;
-  --tag-contributor: #f5acd8;
-  --tag-invalid: #b3bdc7;
+  --tag-lore: #8dd8c8;
+  --tag-contributor: #f2a8d4;
+  --tag-invalid: #9aa5b1;
 
-  --font: "Segoe UI", Roboto, sans-serif;
-  --font-head: "Segoe UI", Roboto, sans-serif;
+  --font: "Segoe UI", "Motiva Sans", Arial, sans-serif;
+  --font-head: "Segoe UI", "Motiva Sans", Arial, sans-serif;
   --font-size: 14px;
-  --radius: 2px;
-  --radius-thumb: 0;
+  --radius: 3px;
+  --radius-thumb: 3px;
   --thumb: 184px;
-  --side: 224px;
+  --side: 236px;
+
+  /* the header and the strip under it: dark on both sides */
+  --st-head: #171a21;
+  --st-head-ink: #dcdedf;
+  --st-head-muted: #9aa3ab;
+  --st-head-accent: #1a9fff;
+  --st-head-hover: #2a3240;
+  --st-strip: linear-gradient(180deg, #1e2733 0%, #1a222d 100%);
+  /* the page: lit from the top as the client's library */
+  --st-glow: radial-gradient(ellipse 110% 520px at 50% -140px, rgba(62, 104, 140, 0.55) 0%, rgba(27, 40, 56, 0) 70%);
+  --st-side: linear-gradient(180deg, #212b38 0%, #19212c 100%);
+  --st-side-line: rgba(0, 0, 0, 0.5);
+  --st-row-hover: rgba(103, 193, 245, 0.1);
+  --st-hero: linear-gradient(180deg, rgba(58, 96, 130, 0.42) 0%, rgba(22, 32, 45, 0.92) 62%), #16202d;
+  --st-bar: rgba(0, 0, 0, 0.28);
+  --st-menu: #222d3b;
+  --st-zebra: rgba(255, 255, 255, 0.025);
+  /* buttons: the client's pale blue, the blue of an action, the green of «Играть» */
+  --st-btn: rgba(103, 193, 245, 0.16);
+  --st-btn-ink: #67c1f5;
+  --st-btn-hover: linear-gradient(-60deg, #417a9b 5%, #3f93cc 95%);
+  --st-btn-hover-ink: #ffffff;
+  --st-blue: linear-gradient(90deg, #1a87e0 0%, #1a75d1 45%, #1a44c2 100%);   /* white on each stop ≥ 3:1 */
+  --st-green: linear-gradient(90deg, #5ba32b 0%, #4a8f24 50%, #3d7a1f 100%);
+  --st-tile: 0 3px 10px rgba(0, 0, 0, 0.5);
+  --st-tile-lit: 0 0 0 2px #1a9fff, 0 0 18px rgba(26, 159, 255, 0.42), 0 10px 24px rgba(0, 0, 0, 0.55);
+  /* the names of the pages and titles: white on the dark side, the text's own on the light */
+  --st-title: #ffffff;
+  --st-title-lit: #ffffff;
   color-scheme: dark;
+  scrollbar-color: #3d4450 #171a21;
 }
 
 :root[data-thumb="s"] { --thumb: 144px; }
 :root[data-thumb="l"] { --thumb: 244px; }
 
+body { background: var(--st-glow) no-repeat, var(--bg); }
+::selection { background: #1a75d1; color: #ffffff; }
+
+/* ── header ───────────────────────────────────────────────────────────── */
+.top {
+  align-items: center;
+  min-height: 52px;
+  gap: 0 18px;
+  padding: 0 20px;
+  background: var(--st-head);
+  color: var(--st-head-ink);
+  border-bottom: 0;
+  box-shadow: 0 1px 0 #000000, 0 3px 12px rgba(0, 0, 0, 0.35);
+}
+.brand { font: 700 15px/1 var(--font-head); letter-spacing: 0.1em; text-transform: uppercase; color: var(--st-head-ink); }
+.brand:hover { color: #ffffff; }
+.bn-2 { color: var(--st-head-accent); }
+.main-nav { align-items: stretch; gap: 2px; align-self: stretch; }
+.main-nav a {
+  display: flex;
+  align-items: center;
+  padding: 8px 10px;
+  border-block: 3px solid transparent;
+  border-radius: 0;
+  color: var(--st-head-muted);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.main-nav a:hover { background: none; color: #ffffff; }
+.main-nav a.active, .main-nav a.active:hover { background: none; color: var(--st-head-accent); border-bottom-color: var(--st-head-accent); }
+.top-tools { min-height: 42px; gap: 6px; }
+.top .skin-button { border: 0; border-radius: 2px; background: #2a2f3a; color: #b8bcbf; padding: 5px 10px; }
+.top .skin-button:hover { background: var(--st-head-hover); color: #ffffff; }
+.top .settings-link.active { background: #3d4450; color: #ffffff; }
+.top .mode-switch { border-color: #2a2f3a; border-radius: 2px; background: #2a2f3a; }
+.top .mode-switch .mode-opt { color: #b8bcbf; }
+.top .mode-switch .mode-opt + .mode-opt { border-left-color: #171a21; }
+.top .mode-switch .mode-opt:hover { background: var(--st-head-hover); color: #ffffff; }
+.top .mode-switch .mode-opt.active { background: #3d4450; color: var(--st-head-accent); }
+
+/* the strip of sections: the library's second row, in small capitals */
+.sections {
+  align-items: stretch;
+  gap: 0 18px;
+  min-height: 38px;
+  padding: 0 20px;
+  background: var(--st-strip);
+  border-bottom: 0;
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.55);
+}
+.sections a {
+  display: flex;
+  align-items: center;
+  border-block: 2px solid transparent;
+  color: var(--st-head-muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.sections a:hover { color: #ffffff; text-decoration: none; }
+.sections a.active { color: #ffffff; border-bottom-color: var(--st-head-accent); font-weight: 700; }
+.sections-sep { background: #3d4450; margin: 11px 0; }
+.page-downloads .layout { padding-inline: 0; }
+
+/* ── the library column: search and tags along the left edge ────────────── */
+.sidebar h3 {
+  margin: 0 0 8px;
+  font: 700 11px/1.3 var(--font-head);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.sidebar h4 {
+  margin: 14px 0 4px;
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.tag-list li { margin: 0 -6px; padding: 2px 6px; border-radius: 2px; }
+.tag-list li:hover { background: var(--st-row-hover); }
+.tag-count { font-variant-numeric: tabular-nums; }
+.hint { color: var(--muted); }
+@media (min-width: 761px) {
+  .layout.with-sidebar { gap: 22px; padding: 0 20px 0 0; }
+  .layout.with-sidebar > .content { padding: 14px 0 40px; }
+  .layout.with-sidebar > .sidebar {
+    align-self: stretch;
+    min-height: calc(100vh - 92px);
+    padding: 16px 14px 30px 18px;
+    background: var(--st-side);
+    box-shadow: inset -1px 0 0 var(--st-side-line);
+  }
+}
+
+/* ── fields and buttons ──────────────────────────────────────────────── */
+input[type="search"], select {
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--field-bg);
+  color: var(--text);
+}
+input[type="search"]:focus, select:focus { border-color: var(--focus); outline: none; box-shadow: 0 0 0 1px var(--focus); }
+input[type="search"]::placeholder { color: color-mix(in srgb, var(--muted) 80%, transparent); }
+/* a field no page styles (the name of «Теги» was the browser's grey bar): the client's dark field; :where — every
+   page's own rule wins */
+:where(input[type="text"], input[type="number"], input:not([type]), textarea) {
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--field-bg);
+  color: var(--text);
+}
+:where(input[type="text"], input[type="number"], input:not([type]), textarea):focus {
+  border-color: var(--focus);
+  outline: none;
+}
+
+button, .button {
+  border: 0;
+  border-radius: 2px;
+  background: var(--st-btn);
+  color: var(--st-btn-ink);
+}
+button:hover, .button:hover { background: var(--st-btn-hover); color: var(--st-btn-hover-ink); }
+button:disabled, button:disabled:hover { background: var(--st-btn); color: var(--st-btn-ink); opacity: 0.5; }
+:where(input[type="submit"], input[type="button"]) {
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 2px;
+  background: var(--st-btn);
+  color: var(--st-btn-ink);
+  cursor: pointer;
+}
+:where(input[type="submit"], input[type="button"]):hover { background: var(--st-btn-hover); color: var(--st-btn-hover-ink); }
+button.danger { color: var(--danger); }
+button.link, button.link:hover { background: none; }
+
+/* the action of a page: the client's blue */
+button.primary, .button.primary, .mbutton.primary, .vbutton.primary, a.vbutton.primary, .mh-btn.primary,
+.cat-btn.primary, .ar-btn.primary, .gl-btn.primary, .sv .sv-btn.primary, .tt .tt-btn.primary,
+button.primary:hover, .button.primary:hover, .mbutton.primary:hover, .vbutton.primary:hover, a.vbutton.primary:hover,
+.mh-btn.primary:hover, .cat-btn.primary:hover, .ar-btn.primary:hover, .gl-btn.primary:hover,
+.sv .sv-btn.primary:hover, .tt .tt-btn.primary:hover {
+  border-color: transparent;
+  background: var(--st-blue);
+  color: #ffffff;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.25);
+}
+/* the main action of a title: green, as «Играть» */
+.manga-info .manga-buttons .mbutton.primary, .mh-hero .mh-btn.primary, .sv .sv-btn.sv-go,
+.tt .tt-btn.tt-go, .tt .tt-btn.primary.tt-start,
+.manga-info .manga-buttons .mbutton.primary:hover, .mh-hero .mh-btn.primary:hover, .sv .sv-btn.sv-go:hover,
+.tt .tt-btn.tt-go:hover, .tt .tt-btn.primary.tt-start:hover {
+  background: var(--st-green);
+  color: #ffffff;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+:is(button.primary, .button.primary, .mbutton.primary, .vbutton.primary, .mh-btn.primary, .cat-btn.primary,
+    .ar-btn.primary, .gl-btn.primary, .sv-btn.primary, .tt-btn.primary):hover { filter: brightness(1.12); }
+
+/* the quiet buttons of the pages: the client's pale blue, square */
+.mbutton, .vbutton, a.vbutton, .mh-btn, .sv .sv-btn, .tt .tt-btn, .tt .tt-chip-btn {
+  border-color: transparent;
+  border-radius: 2px;
+  background: var(--st-btn);
+  color: var(--st-btn-ink);
+}
+.mbutton:hover, .vbutton:hover, a.vbutton:hover, .mh-btn:hover, .sv .sv-btn:hover, .tt .tt-btn:hover,
+.tt .tt-chip-btn:hover {
+  border-color: transparent;
+  background: var(--st-btn-hover);
+  color: var(--st-btn-hover-ink);
+  filter: none;
+}
+.tt .tt-chip-btn[aria-pressed="true"], .tt .tt-chip-btn[aria-pressed="true"]:hover { background: var(--accent); color: #ffffff; }
+.manga-sorts a, .manga-sorts .link { border-radius: 2px; background: var(--st-btn); color: var(--st-btn-ink); }
+.manga-sorts a:hover, .manga-sorts .link:hover { background: var(--st-btn-hover); color: #ffffff; }
+.manga-sorts a.active { background: var(--accent); color: #ffffff; }
+
+/* switches: the client's blue when on */
+input[type="checkbox"].switch { border-radius: 10px; background: #3d4450; border-color: #3d4450; }
+input[type="checkbox"].switch:checked { background: #1a9fff; border-color: #1a9fff; }
+input[type="checkbox"].switch:checked::before { background: #ffffff; }
+
+/* ── tiles: lifted, lit blue under the cursor ───────────────────────────── */
+.result-bar { color: var(--muted); }
+.thumbs { gap: 8px; }
+.thumb img { border-radius: 3px; box-shadow: var(--st-tile); transition: box-shadow var(--m-hover, 0s) ease, border-color var(--m-hover, 0s) ease; }
+.thumb-link:hover img { border-color: transparent; box-shadow: var(--st-tile-lit); }
+.thumb.untagged img { border-color: var(--tag-meta); }
+.badge { border-radius: 2px; background: rgba(14, 20, 27, 0.85); letter-spacing: 0.03em; }
+
+.cover, .mh-card-pic, .vcard-pic {
+  border-radius: 3px;
+  box-shadow: var(--st-tile);
+  transition: box-shadow var(--m-hover, 0s) ease;
+}
+.cover:hover, .cover:focus-visible, .mh-card:hover .mh-card-pic, .vcard:hover .vcard-pic { box-shadow: var(--st-tile-lit); }
+.cover.set { box-shadow: var(--st-tile), 5px -5px 0 -1px rgba(103, 193, 245, 0.35), 10px -10px 0 -2px rgba(103, 193, 245, 0.18); }
+.cover-caption { background: linear-gradient(180deg, rgba(14, 20, 27, 0.55) 0%, rgba(14, 20, 27, 0.92) 100%); color: #ffffff; }
+.mbadge, .vbadge, .mh-card-type { border-radius: 2px; background: rgba(14, 20, 27, 0.86); letter-spacing: 0.03em; }
+.mbadge.lang { background: var(--accent); color: #ffffff; }
+.mh-card-bar::before { background: #1a9fff; }
+.mh-card-title, .vcard-title { color: var(--text); }
+.mh-card:hover .mh-card-title, .vcard:hover .vcard-title { color: var(--st-title-lit); }
+.manga-head h1, .mh-head h1, .mh-shelf h2 { color: var(--st-title); font-weight: 700; }
+.manga-head h1 small, .mh-head h1 small { color: var(--muted); }
+
+/* ── a title: the client's page of a game — the lit header, the bar of actions ── */
+.manga-info, .mh-hero, .sv .sv-hero, .tt .tt-hero {
+  padding: 22px;
+  border-radius: 3px;
+  background: var(--st-hero);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+.manga-cover img, .mh-cover, .sv .sv-cover, .tt .tt-cover { border-radius: 3px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6); }
+.manga-meta h1, .mh-about h1, .sv .sv-name, .tt .tt-name { color: var(--st-title); font-weight: 700; letter-spacing: 0; }
+.manga-buttons, .sv .sv-actions, .tt .tt-actions {
+  padding: 10px;
+  border-radius: 3px;
+  background: var(--st-bar);
+}
+.mtag { border-radius: 2px; background: var(--st-btn); color: var(--st-btn-ink); }
+.mtag:hover { background: var(--st-btn-hover); color: #ffffff; }
+.mtag.plain:hover { background: var(--st-btn); color: var(--st-btn-ink); }
+.mh-progress, .vrate { color: var(--muted); }
+
+/* ── lists, tables, pages of numbers, the look menu ────────────────────── */
+.paginator a { border: 0; border-radius: 2px; background: var(--st-btn); color: var(--st-btn-ink); }
+.paginator a:hover { background: var(--st-btn-hover); color: #ffffff; }
+.paginator b { border: 0; border-radius: 2px; background: var(--accent); color: #ffffff; }
+.tag-table th, table.rows th, .px-table th, .pick-table th {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.tag-table tr:nth-child(even) td, table.rows tbody tr:nth-child(even) td { background: var(--st-zebra); }
+.tag-table td { border-bottom-color: transparent; }
+.skin-list { background: var(--st-menu); border-color: #0e141b; border-radius: 3px; box-shadow: var(--shadow); }
+.tool-head h1, .sx h1 { color: var(--st-title); }
+.sx-nav a { border-radius: 0 2px 2px 0; }
+.sx-nav a.on { background: var(--st-row-hover); border-left-color: #1a9fff; }
+.sx-nav a.on svg { color: #1a9fff; }
+
+/* the picture's page: the dark stage of the client's screenshots */
+.post-media { border-radius: 2px; }
+
+@media (max-width: 760px) {
+  .top { gap: 2px 8px; padding: 4px 12px; }
+  .main-nav a { padding: 6px; font-size: 12px; letter-spacing: 0.03em; }
+  .sections { padding-inline: 12px; gap: 0 14px; }
+  .manga-info, .mh-hero, .sv .sv-hero, .tt .tt-hero { padding: 14px; }
+}
+
+/* (v5.44.207) Steam on the light side: the header and the strip of sections stay the client's dark (their tokens
+   above), the page a pale blue-grey with white panels; the buttons the same shapes in a deeper blue */
 :root[data-variant="light"] {
-  --bg: #f3f6fa;
-  --panel: #e6edf4;
-  --panel-2: #dce6f0;
-  --border: #adbccd;
-  --text: #1a293a;
-  --muted: #46596c;
-  --link: #115f98;
-  --link-hover: #09436f;
-  --accent: #086dad;
+  --bg: #e6edf3;
+  --panel: #ffffff;
+  --panel-2: #d6e4ef;
+  --border: #b9c9d8;
+  --text: #1b2838;
+  --muted: #4b5a69;
+  --link: #155ea8;
+  --link-hover: #0b3f73;
+  --accent: #1a75d1;
   --accent-ink: #ffffff;
-  --bar-bg: #e9f1f9;
-  --bar-ink: #263a50;
-  --bar-active-bg: #e9f1f9;
-  --bar-active-ink: #095884;
-  --thumb-bg: #e6edf4;
-  --thumb-ring: #086dad;
-  --danger: #9c2e36;
-  --focus: #086dad;
-  --shadow: 0 8px 28px rgba(25, 53, 79, 0.16);
+  --accent-text: #155ea8;
+  --thumb-bg: #d6e4ef;
+  --thumb-ring: #1a75d1;
+  --field-bg: #ffffff;
+  --danger: #b3261e;
+  --focus: #1a75d1;
+  --good: #3d7a1f;
+  --shadow: 0 10px 30px rgba(27, 40, 56, 0.18);
 
   --tag-artist: #8b3829;
   --tag-character: #30631c;
@@ -73,40 +376,22 @@
   --tag-lore: #256451;
   --tag-contributor: #85416e;
   --tag-invalid: #525e6a;
+
+  --st-glow: radial-gradient(ellipse 110% 520px at 50% -140px, rgba(102, 192, 244, 0.28) 0%, rgba(230, 237, 243, 0) 70%);
+  --st-side: linear-gradient(180deg, #f5f8fb 0%, #edf2f6 100%);
+  --st-side-line: #c9d6e2;
+  --st-row-hover: rgba(26, 117, 209, 0.09);
+  --st-hero: linear-gradient(180deg, rgba(102, 192, 244, 0.22) 0%, rgba(255, 255, 255, 0.96) 62%), #ffffff;
+  --st-bar: rgba(27, 40, 56, 0.06);
+  --st-menu: #ffffff;
+  --st-zebra: rgba(27, 40, 56, 0.035);
+  --st-btn: rgba(26, 117, 209, 0.12);
+  --st-btn-ink: #155ea8;
+  --st-btn-hover: linear-gradient(-60deg, #1a5fa8 5%, #3a8fd0 95%);
+  --st-tile: 0 2px 8px rgba(27, 40, 56, 0.22);
+  --st-tile-lit: 0 0 0 2px #1a75d1, 0 0 16px rgba(26, 117, 209, 0.3), 0 8px 20px rgba(27, 40, 56, 0.25);
+  --st-title: #1b2838;
+  --st-title-lit: #155ea8;
   color-scheme: light;
-}
-
-.top {
-  align-items: center;
-  min-height: 51px;
-  gap: 0 14px;
-  padding: 0 18px;
-}
-
-.brand { font-size: 16px; letter-spacing: 0; }
-.main-nav { align-items: stretch; gap: 3px; align-self: stretch; }
-.main-nav a {
-  display: flex;
-  align-items: center;
-  padding: 8px 9px;
-  border-block: 2px solid transparent;
-  border-radius: 0;
-  font-size: 13px;
-  font-weight: 600;
-}
-.main-nav a.active { border-bottom-color: var(--bar-active-ink); }
-.main-nav a:hover { color: var(--bar-active-ink); }
-.top-tools { min-height: 42px; gap: 5px; }
-.skin-button { border-radius: 2px; }
-.top .skin-button:hover { background: var(--panel-2); }
-.sections { gap: 4px 16px; padding-inline: 18px; }
-.sections a { font-weight: 600; }
-.sections a.active { color: var(--link); }
-
-.page-downloads .layout { padding-inline: 0; }
-
-@media (max-width: 720px) {
-  .top { gap: 2px 8px; padding: 4px 12px; }
-  .main-nav a { padding: 6px; }
-  .sections { padding-inline: 12px; }
+  scrollbar-color: #a9b9c8 #e6edf3;
 }

@@ -46,6 +46,10 @@ def post_key(host: str, url: str) -> tuple[str, str] | None:
     site = normalize_host(host or parsed.netloc)
     if not site:
         return None
+    from core.parser.sites.fapreactor import post_identity
+    reactor = post_identity(str(url or ""))
+    if reactor and reactor[0] == site:
+        return reactor
     query = parse_qs(parsed.query)
     if "page=post" in parsed.query and query.get("id") and str(query["id"][0]).isdigit():
         return site, str(query["id"][0])

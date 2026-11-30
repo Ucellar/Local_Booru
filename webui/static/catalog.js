@@ -468,7 +468,7 @@
     const more = form.querySelector("[data-cat-more]");
     const notes = form.querySelector(".cat-notes");
     const all = readKept();
-    all[here] = { url: here, at: Date.now(), y: window.scrollY, grid: copy.innerHTML, page: grid.dataset.page || "",
+    all[here] = { url: here, query: form.dataset.query, at: Date.now(), y: window.scrollY, grid: copy.innerHTML, page: grid.dataset.page || "",
       more: more ? more.getAttribute("href") : "", end: !!form.querySelector(".cat-end"), notes: notes ? notes.innerHTML : "" };
     let urls = Object.keys(all).filter((u) => all[u] && typeof all[u].grid === "string")
       .sort((a, b) => (all[b].at || 0) - (all[a].at || 0)).slice(0, KEEP_FEEDS);
@@ -495,7 +495,7 @@
     if (called) {
       try { sessionStorage.removeItem(RETURN); } catch (_) { /* it gets old by itself */ }
     }
-    if (!kept || typeof kept.grid !== "string" || !kept.grid || !(called || (nav && nav.type === "back_forward"))
+    if (!kept || kept.query !== form.dataset.query || typeof kept.grid !== "string" || !kept.grid || !(called || (nav && nav.type === "back_forward"))
         || Date.now() - (Number(kept.at) || 0) > KEEP_FOR) return;
     const main = form.querySelector(".cat-main");
     if (!main) return;

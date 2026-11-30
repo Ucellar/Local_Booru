@@ -235,7 +235,8 @@ def reverse_upload_image(path, settings=None, log=None) -> Path:
         working = None
         rgb = None
         try:
-            with Image.open(source) as image:
+            from core.tagger.hashing import STILL_DECODERS
+            with STILL_DECODERS, Image.open(source) as image:
                 # Reverse services operate on a still image.  For animated files
                 # use frame zero; video callers already pass a cached JPEG frame.
                 try:

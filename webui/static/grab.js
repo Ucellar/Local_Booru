@@ -17,6 +17,7 @@
   const pager = section.querySelector(".grab-pages");
   const pageNote = section.querySelector(".grab-page-note");
   const sizes = section.querySelector(".thumb-sizes");
+  const retryPreviews = section.querySelector('[data-action="grab-retry-previews"]');
   const pageSize = Number(data.pageSize) || 42;
   const bar = section.querySelector(".select-bar");
   const jobBox = section.querySelector(".grab-job");
@@ -34,6 +35,7 @@
   const byKey = new Map();
   let current = -1;               // the card in the post view
   let busy = false;
+  let recovery = null;
   let jobTimer = 0;
 
   const media = (key, v) => `/grab/media?s=${encodeURIComponent(search.id)}&k=${encodeURIComponent(key)}&v=${v}`;
@@ -72,6 +74,92 @@
     }
   }
 
+  // Fetch each visible tile once so its error message comes from the same response as the image.
+  const previewRequests = new WeakMap();
+  const nearViewport = new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting } of entries) {
+      if (!isIntersecting || !target.isConnected) continue;
+      nearViewport.unobserve(target);
+      loadPreview(target);
+    }
+  }, { rootMargin: "250px" });
+
+  function releasePreview(tile) {
+    nearViewport.unobserve(tile);
+    previewRequests.get(tile)?.abort();
+    previewRequests.delete(tile);
+  }
+
+  function updateRetryButton() {
+    retryPreviews.hidden = !results.querySelector('[data-preview="failed"]');
+  }
+
+  async function retryFailedPreviews() {
+    const id = search?.id;
+    if (!id || retryPreviews.disabled) return;
+    const tiles = Array.from(results.querySelectorAll('[data-preview="failed"]'));
+    const hosts = new Set(tiles.flatMap((tile) => byKey.get(tile.dataset.id)?.site_hosts || []));
+    retryPreviews.disabled = true;
+    try {
+      // Even if refreshing the session fails, the original session may now serve the image.
+      await Promise.allSettled(Array.from(hosts, (site) => postJson("/api/grab/refresh-session", { s: id, site })));
+      if (search?.id !== id) return;
+      for (const tile of tiles) {
+        if (!tile.isConnected || tile.dataset.preview !== "failed") continue;
+        tile.dataset.preview = "retry";
+        const note = tile.querySelector(".grab-no-preview");
+        note.removeAttribute("title");
+        note.textContent = "Повторная загрузка…";
+        nearViewport.observe(tile);
+      }
+    } finally {
+      retryPreviews.disabled = false;
+      updateRetryButton();
+    }
+  }
+
+  async function loadPreview(tile) {
+    const controller = previewRequests.get(tile);
+    if (!controller) return;
+    const { signal } = controller;
+    const img = tile.querySelector("img");
+    const note = tile.querySelector(".grab-no-preview");
+    let blobUrl;
+    try {
+      const url = media(tile.dataset.id, "preview");
+      const options = { signal, cache: tile.dataset.preview === "retry" ? "reload" : "default" };
+      let response = await fetch(url, options);
+      if ([503, 504].includes(response.status)) {
+        note.textContent = "Повторная загрузка…";
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        if (signal.aborted) return;
+        response = await fetch(url, options);
+      }
+      if (!response.ok) {
+        const detail = await response.json().catch(() => ({}));
+        throw new Error(detail.error || `Ошибка HTTP ${response.status}`);
+      }
+      blobUrl = URL.createObjectURL(await response.blob());
+      img.src = blobUrl;
+      await img.decode();
+      if (signal.aborted) return;
+      img.hidden = false;
+      note.hidden = true;
+      tile.dataset.preview = "ready";
+    } catch (error) {
+      if (signal.aborted) return;
+      tile.dataset.preview = "failed";
+      note.textContent = "Нет превью";
+      const detail = document.createElement("small");
+      detail.textContent = error.message;
+      note.appendChild(detail);
+      note.title = error.message;
+      updateRetryButton();
+    } finally {
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
+    }
+  }
+
   function cardEl(c) {
     const art = document.createElement("article");
     art.className = "thumb" + (c.video ? " is-video" : "") + (c.tags.length ? "" : " untagged");
@@ -85,14 +173,13 @@
     link.title = c.tags.slice(0, 60).map((t) => t[0]).join(" ");
     const img = document.createElement("img");
     img.alt = "";
-    img.loading = "lazy";
-    img.decoding = "async";
+    img.hidden = true;
     const missing = document.createElement("span");
     missing.className = "grab-no-preview";
-    missing.hidden = true;
-    missing.textContent = "Нет превью";
-    img.addEventListener("error", () => { img.hidden = true; missing.hidden = false; }, { once: true });
-    img.src = media(c.key, "preview");
+    missing.textContent = "Загрузка превью…";
+    art.dataset.preview = "loading";
+    previewRequests.set(art, new AbortController());
+    nearViewport.observe(art);
     const caption = document.createElement("span");
     caption.className = "thumb-caption";
     const lead = ["artist", "character", "copyright"].flatMap((cat) => c.tags.filter((t) => t[1] === cat));
@@ -146,7 +233,8 @@
       Object.assign(saved, c);
       const node = cardNode(c.key);
       if (node) {
-        if (changedSources && !node.querySelector(".grab-no-preview").hidden) {
+        if (changedSources && node.dataset.preview !== "ready") {
+          releasePreview(node);
           node.replaceWith(cardEl(saved));
           LB.refreshSelection?.();
         } else {
@@ -222,7 +310,11 @@
     wanted.forEach((node, index) => {
       if (results.children[index] !== node) results.insertBefore(node, results.children[index] || null);
     });
-    while (results.children.length > wanted.length) results.lastElementChild.remove();
+    while (results.children.length > wanted.length) {
+      releasePreview(results.lastElementChild);
+      results.lastElementChild.remove();
+    }
+    updateRetryButton();
     LB.refreshSelection?.();
     paintPager();
     renderTags();
@@ -238,12 +330,39 @@
   function renderStatus() {
     if (!search) { statusLine.textContent = ""; return; }
     const pending = new Set(search.pending || []);
-    const parts = [`Найдено: ${cards.length}`];
+    const failed = Object.values(search.sites || {}).some((site) => site.error);
+    const parts = !cards.length && failed ? ["Не все сайты ответили на запрос"] : [`Найдено: ${cards.length}`];
     Object.values(search.sites || {}).forEach((s) => {
-      if (pending.has(s.label)) parts.push(`${s.label} — жду ответа`);
+      if (s.in_window) parts.push(`${s.label} — пройдите проверку или войдите в окне сайта`);
+      else if (pending.has(s.label)) parts.push(`${s.label} — жду ответа`);
       else if (s.error) parts.push(`${s.label}: ${s.error}`);
       else parts.push(`${s.label} ${s.posts}${s.done ? "" : "+"}`);
     });
+    const retries = section.querySelector(".grab-site-retries");
+    retries.replaceChildren();
+    for (const [host, lane] of Object.entries(search.sites || {})) {
+      const active = recovery?.id === search.id && recovery.host === host;
+      if (!lane.can_retry && !active) continue;
+      const addAction = (action, label, title = "") => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "link";
+        button.dataset.action = action;
+        button.dataset.host = host;
+        button.textContent = label;
+        if (title) button.title = title;
+        button.disabled = Boolean(recovery?.id === search.id || search.pending?.length);
+        retries.append(button, " ");
+      };
+      if (lane.can_retry || active) {
+        addAction("grab-retry-site", "Повторить поиск · " + lane.label);
+      }
+      if (lane.can_open_in_app || (active && recovery.inApp)) {
+        addAction("grab-site-page", "Открыть сайт · " + lane.label,
+                  "Сайт откроется в отдельном окне браузера: пройдите проверку или войдите — граббер продолжит " +
+                  "через API сайта с вашим ключом и этим входом. Окно можно свернуть.");
+      }
+    }
     const sk = search.skipped || {};
     const hidden = [];
     if (sk.owned) hidden.push(`уже есть — ${sk.owned}`);
@@ -334,6 +453,7 @@
     const viewed = viewer.open ? cards[current]?.key : null;
     const changed = result.cards.length || result.updated.length || result.removed.length;
     search = result.search;
+    if (recovery && (recovery.id !== search.id || !search.pending?.length)) recovery = null;
     if (changed) {
       updateCards(result.updated);
       removeCards(result.removed);
@@ -366,6 +486,7 @@
       } catch (err) {
         if (sameSearch()) {
           search.pending = [];
+          recovery = null;
           search.more = false;
           renderStatus();
           paintPager();
@@ -391,7 +512,9 @@
       cards = [];
       pages = [];
       byKey.clear();
+      Array.from(results.children).forEach(releasePreview);
       results.replaceChildren();
+      updateRetryButton();
       renderTags();
       if (LB.selected) LB.selected.clear();
       bar.querySelector(".action-status").textContent = "";
@@ -400,7 +523,7 @@
       let opened = false;
       const summarize = (result) => {
         if (result.error_note) statusLine.textContent = result.error_note;
-        else if (!cards.length && !search.pending?.length) {
+        else if (!cards.length && !search.pending?.length && !Object.values(search.sites || {}).some((s) => s.error)) {
           statusLine.textContent += hasNextBatch() ? " — попробуйте следующую страницу" : " — ничего не нашлось";
         } else if (!opened && search.link && cards.length === 1) {
           opened = true;
@@ -464,6 +587,17 @@
     }
   }
 
+  // (v5.44.210) «Искать с этим входом» of a site's window (ui/grab_site_session.py): the person signed in there after
+  // its check — this search asks the site again, through the same window.
+  window.addEventListener("lb-grab-site-pass", (event) => {
+    const host = String(event.detail?.host || "");
+    if (!search || busy || search.pending?.length || !Object.hasOwn(search.sites || {}, host)) return;
+    const button = document.createElement("button");
+    button.dataset.action = "grab-site-page";
+    button.dataset.host = host;
+    recoverSite(button, "/api/grab/site-page");
+  });
+
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     runSearch();
@@ -480,7 +614,7 @@
   // ── the post view ──────────────────────────────────────────────────────
   results.addEventListener("click", (event) => {
     const node = event.target.closest(".thumb");
-    if (!node || root.classList.contains("selecting")) return;
+    if (!node || event.target.closest("button") || root.classList.contains("selecting")) return;
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.button !== 0) return;   // the post on its site
     event.preventDefault();
     openView(cards.findIndex((c) => c.key === node.dataset.id));
@@ -498,9 +632,20 @@
       paintPage();
     }
     const token = ++viewToken;              // a late answer for a card no longer shown is dropped
-    const img = viewer.querySelector(".gv-media img");
+    const previous = viewer.querySelector(".gv-media img");
+    const img = document.createElement("img");
+    img.alt = "";
+    img.hidden = true;
+    previous.replaceWith(img);
     const note = viewer.querySelector(".gv-note");
-    img.hidden = false;
+    note.hidden = false;
+    note.textContent = "Загружаю изображение…";
+    img.onload = () => {
+      if (token !== viewToken) return;
+      img.hidden = false;
+      note.hidden = !c.video;
+      note.textContent = c.video ? "Видео: здесь только кадр — посмотреть можно на сайте или после скачивания." : "";
+    };
     img.onerror = () => {
       if (token !== viewToken) return;
       img.hidden = true;
@@ -508,8 +653,6 @@
       note.textContent = "Превью недоступно. Пост можно открыть на сайте.";
     };
     img.src = media(c.key, c.video ? "preview" : "sample");
-    note.hidden = !c.video;
-    note.textContent = c.video ? "Видео: здесь только кадр — посмотреть можно на сайте или после скачивания." : "";
     viewer.querySelector("#gv-title").textContent = c.sites.join(", ") + (c.w && c.h ? ` · ${c.w}×${c.h}` : "");
     viewer.querySelector(".gv-prev").disabled = index === 0;
     viewer.querySelector(".gv-next").disabled = index === cards.length - 1 && !hasNextBatch();
@@ -658,7 +801,38 @@
     }
   }
 
+  async function recoverSite(button, endpoint) {
+    if (busy || !search || search.pending?.length) return;
+    const id = search.id;
+    const host = button.dataset.host;
+    busy = true;
+    recovery = { id, host, inApp: button.dataset.action === "grab-site-page" };
+    renderStatus();
+    try {
+      const body = { s: id, site: host, partial: true };
+      const result = await postJson(endpoint, body);
+      if (search?.id !== id) return;
+      const round = { tail: pages[pages.length - 1] };
+      pageMessage("");
+      applyBatch(result, round);
+      const showLinkedPost = () => {
+        if (search.link && cards.length === 1 && !search.pending?.length) openView(0);
+      };
+      showLinkedPost();
+      watchSearch(round, showLinkedPost);
+    } catch (err) {
+      recovery = null;
+      if (search?.id === id) pageMessage(err.message, true);
+    } finally {
+      busy = false;
+      if (search?.id === id) renderStatus();
+    }
+  }
+
   Object.assign(actions, {
+    "grab-retry-site": (button) => recoverSite(button, "/api/grab/retry-site"),
+    "grab-site-page": (button) => recoverSite(button, "/api/grab/site-page"),
+    "grab-retry-previews": retryFailedPreviews,
     "grab-page": (el) => goToPage(Number(el.dataset.page)),
     "grab-tag-add"(el) {
       searchFor(queryInput.value.trim() + " " + el.dataset.tag);

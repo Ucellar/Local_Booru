@@ -63,6 +63,7 @@ def register(router) -> None:
     router.add("GET", r"/api/videos/find-state", find_state)
     router.add("GET", r"/api/videos/find-poster", find_poster)
     router.add("POST", r"/api/videos/download", download)
+    router.add("POST", r"/api/videos/follow", follow)
     router.add("GET", r"/api/videos/download-state", download_state)
     router.add("GET", r"/api/videos/measure", measure)
     router.add("POST", r"/api/videos/download/stop", download_stop)
@@ -97,39 +98,36 @@ def page(req: Request) -> Response:
     sites = ["hentasis1.top", "hentai-xs.com", "hentaihaven.xxx"]
     embeds = _has_embeds()
     sites += ["hfshare.me"] if embeds else []
-    sites += [f"YummyAnime — все озвучки (Kodik, CVH{', AniLiberty' if sources else ''})"] if dubs \
+    sites += ["YummyAnime — озвучки и субтитры"] if dubs \
         else ["YummyAnime — серии с AniLiberty"] if sources else []
     sites += ["AniLiberty"] if sources else []
     if dubs:
-        frames = ("У YummyAnime программа берёт все озвучки и субтитры тайтла из плееров Kodik (до 720p) и CVH (до "
-                  "1080p)" + (", а озвучку AniLibria — ещё и с её собственного сайта AniLiberty (до 1080p)" if sources else "")
-                  + ": каждая озвучка — своя вкладка сериала. Отметьте нужные серии или «пробную серию» озвучки, "
-                  "выберите качество и нажмите «Скачать». Плееры Alloha и Aksor программа не скачивает.")
+        frames = ("У YummyAnime каждая озвучка и субтитры — своя вкладка сериала. Отметьте нужные серии или "
+                  "«пробную серию» озвучки, выберите качество и нажмите «Скачать». Если плеер не отдаст серию, "
+                  "программа попробует другой источник той же озвучки."
+                  + (" Озвучка AniLibria доступна также с её сайта AniLiberty." if sources else ""))
     elif sources:
-        frames = ("У YummyAnime видео в чужом плеере (Kodik) — сейчас программа его не трогает, а серии этого тайтла ищет на "
-                  "AniLiberty по номерам Shikimori и MyAnimeList: это будет тот же тайтл и тот же сезон, а описание и "
-                  "постер останутся с YummyAnime. Ссылка прямо на релиз AniLiberty тоже подходит."
-                  + (" Все озвучки из Kodik и CVH — это включается в «Настройки → Видео»." if can_dubs else ""))
+        frames = ("Программа берёт описание и постер с YummyAnime, а серии этого тайтла ищет на AniLiberty по номерам "
+                  "Shikimori и MyAnimeList. Можно вставить и ссылку на релиз AniLiberty."
+                  + (" Выбор озвучек YummyAnime включается в «Настройки → Видео»." if can_dubs else ""))
     else:
-        frames = ("С YummyAnime и других сайтов с плеером Kodik и подобными программа сейчас не скачивает. "
-                  + ("Все озвучки YummyAnime или серии с AniLiberty" if can_dubs else "Серии с AniLiberty")
-                  + " — это включается в «Настройки → Видео».")
+        options = "Все озвучки YummyAnime и поиск серий на AniLiberty" if can_dubs else "Поиск серий на AniLiberty"
+        frames = options + " можно включить в «Настройки → Видео»."
     chips = "".join(f'<li>{esc(site)}</li>' for site in sites) + ('<li class="vget-any">и другие — пробуйте любую ссылку</li>'
                                                                  if embeds else "")
-    embeds_help = ("""      <p>Если видео на странице — в плеере другого сайта (как на hfshare: несколько плееров, в каждом все серии),
-      программа открывает каждый плеер и берёт видео из первого, который отдаёт его открыто; его субтитры
-      кладутся рядом с серией. Так получается и с сайтами не из списка.</p>""" if embeds else "")
+    embeds_help = ("""      <p>Если на странице несколько встроенных плееров, программа ищет в них доступное видео.
+      Субтитры, которые отдаёт плеер, сохраняются рядом с серией.</p>""" if embeds else "")
     merge_on = " checked" if req.settings.get("video_dub_merge", True) else ""
     autofind = ' data-autofind="1"' if address and req.arg("go") == "1" else ""
     body = f"""<div class="vget" id="vid-get"{autofind}>
   <section class="vget-ask" aria-labelledby="vget-title">
     <h1 id="vget-title">Скачать с сайта</h1>
-    <p class="vget-lead">Вставьте ссылку на тайтл — программа найдёт его серии и скачает их в папку видео вместе с
-      описанием и постером.</p>{trouble}
+    <p class="vget-lead">Вставьте ссылку на тайтл или серию, чтобы выбрать видео для скачивания.
+      Подойдёт и прямая ссылка на файл, поток HLS (.m3u8) или запись DASH (.mpd).</p>{trouble}
     <form class="vget-form" data-form="vid-find-url">
-      <label class="vh" for="vid-find-url">Ссылка на тайтл</label>
+      <label class="vh" for="vid-find-url">Ссылка на страницу, видеофайл или плейлист</label>
       <div class="vget-row"><input id="vid-find-url" type="text" inputmode="url" name="url" spellcheck="false"
-        autocomplete="off" value="{esc(address)}" placeholder="Ссылка на тайтл или на любую его серию — вставьте, поиск начнётся сам">
+        autocomplete="off" value="{esc(address)}" placeholder="Ссылка на тайтл, серию, видеофайл или плейлист">
       <button type="submit" class="vbutton primary">Найти серии</button></div>
       <span class="action-status" role="status"></span>
     </form>
@@ -144,13 +142,13 @@ def page(req: Request) -> Response:
       </form>
     <details class="vget-help">
       <summary>Почему подходят не все сайты</summary>
-      <p>Программа берёт только то, что страница отдаёт открыто: файл, на который ссылается плеер сайта, или открытый
-      поток HLS. Если каждая серия на своей странице (как на hentaihaven), программа откроет их сама — хватит ссылки на
-      тайтл или на любую серию.</p>
+      <p>Если каждая серия на своей странице, программа откроет их сама. Хватит ссылки на тайтл или на любую серию.</p>
       <p class="vget-sources">{esc(frames)}</p>
 {embeds_help}
-      <p>Зашифрованные потоки и закрытые плееры программа не скачивает: это защита сайта. Если сайт не пускает
-      программу (проверка на роботов), сохраните страницу в браузере (Ctrl+S) и загрузите файл.</p>
+      <p>Прямой эфир HLS можно записать, если звук и видео идут в одном потоке. Чтобы завершить запись и сохранить
+      полученную часть, остановите загрузку. Для DASH подходят готовые записи без DRM.</p>
+      <p>Если сайт просит пройти проверку, откройте его в браузере.
+      После проверки можно сохранить страницу тайтла (Ctrl+S) и загрузить её здесь.</p>
     </details>
     </div>
   </section>
@@ -216,7 +214,7 @@ def page(req: Request) -> Response:
 
 
 # ── «Найти видео» ────────────────────────────────────────────────────────────────────
-def _start_find(req: Request, label: str, get_page, address: str = "") -> Response:
+def _start_find(req: Request, label: str, get_page, address: str = "", listing: bool = False) -> Response:
     from core import page_jobs
     from webui.pages.videos import _window_fetch
     root, why = _root(req.settings)
@@ -226,7 +224,7 @@ def _start_find(req: Request, label: str, get_page, address: str = "") -> Respon
     settings = _find_settings(req.settings)
 
     def run(say, stop_check):
-        return _find_with(address, get_page, root, settings, window, say, stop_check)
+        return _find_with(address, get_page, root, settings, window, say, stop_check, listing=listing)
     try:
         task = page_jobs.start(FIND, label, run)
     except page_jobs.TaskBusy as exc:
@@ -236,23 +234,32 @@ def _start_find(req: Request, label: str, get_page, address: str = "") -> Respon
 
 def _find_settings(settings: dict) -> dict:
     return {key: settings.get(key) for key in ("video_source_aniliberty", "aniliberty_url", "video_source_dubs",
-                                               "yummy_api_url")}
+                                               "yummy_api_url", "root", "output_dir", "sqlite_db_folder")}
 
 
-def _find_with(address: str, get_page, root: Path, settings: dict, window, say, stop_check) -> dict:
+def _find_with(address: str, get_page, root: Path, settings: dict, window, say, stop_check, series_only=False,
+               listing=False) -> dict:
     """«Найти серии»: what a page (``address``; ``get_page(say)`` reads it — a saved one too) offers →
-    {"found", "root", "address"} | {"failed"} | {"stopped"}."""
-    from core import video_download, video_dubs, video_sources
+    {"found", "root", "address"} | {"failed"} | {"stopped"}.  (v5.44.239) ``listing`` — «Найти все видео списка»:
+    the page is a list of the site's videos, every one of them is found (``core/video_listing``); a page that gives
+    no video of its own but is such a list says so ({"failed", "offer_list"})."""
+    from core import video_direct, video_download, video_dubs, video_extractor, video_sources
     from core import video_meta_import as I
     if get_page is None:
         def get_page(say):
-            say(f"Страница: {address}")
-            return I.page_from_url(address, progress=say, window_fetch=window)
+            display = address.partition("#")[0]
+            say(f"Открываю {display}" if video_download.restorable_address(display) else "Открываю ссылку")
+            if video_extractor.supports(address) and _has_embeds():
+                return video_extractor.read_page(address, stop_check)
+            return I.page_from_url(address, progress=say, window_fetch=window, accept_media=True, stop=stop_check)
+    if listing:
+        return _find_listing(address, get_page, root, settings, window, say, stop_check)
     try:                                         # a page of AniLiberty: its release, the page is not read
         found = video_sources.find_alias(address, root, settings=settings, say=say, stop_check=stop_check)
     except video_sources.SourceError as exc:
         return {"failed": str(exc)}
     dub_failure = ""
+    got = None
     if found is None:                            # a page of YummyAnime: all its voice-overs, by its API
         try:
             found = video_dubs.find_address(address, root, settings=settings, say=say, stop_check=stop_check)
@@ -264,18 +271,40 @@ def _find_with(address: str, get_page, root: Path, settings: dict, window, say, 
     if found is None:
         try:
             got = get_page(say)
+        except I.Blocked as exc:
+            return {"failed": str(exc), "offer_saved_page": True}
         except I.MetaImportError as exc:
-            return {"failed": str(exc)}
+            return {"failed": video_download.failure_text(exc)}
+        if isinstance(got, video_direct.MediaLink):
+            found = got.found(address, root, say, stop_check)
+            address = found.page.url  # signed media URLs live only in the active Remote, never in the queue or UI
+    if found is None:
         from core import video_watch             # (v5.44.139) a site of hentai: the program's gate, as «Смотреть»
         closed = video_watch.page_closed(address, getattr(got, "html", ""), getattr(got, "url", "") or address)
         if closed:
             return {"failed": closed}
 
+        if _has_embeds():
+            from core.video_embeds import player_access_denial
+            denied = player_access_denial(got.html)
+            if denied:
+                return {"failed": denied}
+
         def fetch(address: str):                 # the pages of the series' episodes, its own page
-            return I.page_from_url(address, progress=lambda _text: None, window_fetch=window)
-        found = video_download.look(got, root, say=say, stop_check=stop_check, fetch=fetch)
+            return I.page_from_url(address, progress=lambda _text: None, window_fetch=window,
+                                   media_origin=getattr(got, "media_origin", ""),
+                                   public_media_only=getattr(got, "public_media_only", False))
+        platform = video_extractor.supports(got.url) and _has_embeds()
+        if platform:
+            found = video_extractor.offer(got, root)
+            address = found.page.url
+        else:
+            found = video_download.look(got, root, say=say, stop_check=stop_check, fetch=fetch)
+        listed = None if platform else _list_offer(found, got)
+        if listed and listed["pages"] > 1:       # (v5.44.239) a site's list of videos in pages: offered as a list,
+            return {"failed": _list_words(listed), "offer_list": listed}  # not asked of other sites' players
         dubs = None
-        if not found.files and not dub_failure:  # its video is another site's player (YummyAnime): its
+        if not platform and not found.files and not dub_failure:  # its video is another site's player (YummyAnime): its
             try:                                 # voice-overs from the players, by the site's API
                 dubs = video_dubs.find(got, root, settings=settings, say=say, stop_check=stop_check)
             except video_dubs.DubError as exc:
@@ -285,34 +314,132 @@ def _find_with(address: str, get_page, root: Path, settings: dict, window, say, 
                 dub_failure = str(exc)
         if dubs is not None:
             found = dubs
-        elif not found.files and not found.frame_site and _embeds(found, say, stop_check):
+        elif not found.files and _embeds(found, say, stop_check):
             pass                                 # … else its episodes through other sites' players in its frames
+        elif stop_check():
+            return {"stopped": True}
+        elif platform:
+            return {"failed": _nothing(found, advice=False)}
         elif not found.files:                    # … else the title on a site that gives its episodes
             try:
                 found = video_sources.find(got, root, settings=settings, say=say, stop_check=stop_check) or found
             except video_sources.SourceError as exc:
                 then = _nothing(found, exc.summary or str(exc), advice=False)
-                return {"failed": _nothing(found, str(exc)),
-                        "history_error": f"{dub_failure}. {then}" if dub_failure else then}
+                listed = _list_offer(found, got)
+                return {"failed": _list_words(listed) if listed else _nothing(found, str(exc)),
+                        "history_error": f"{dub_failure}. {then}" if dub_failure else then,
+                        **({"offer_list": listed} if listed else {})}
     videos = sum(1 for f in found.files if f.kind == "video")
     sounds = len(found.files) - videos
     if found.files and all(f.blocked for f in found.files):
         return {"failed": "Скачать с этой страницы нечего: " + found.files[0].blocked}
     if found.files:
+        from core import video_card_import
+        video_card_import.prepare(found, settings, address=address, series_only=series_only)
         say(f"Нашлось серий во всех озвучках: {videos}" if found.choose == "dubs" else
             f"Нашлось видео: {videos}" + (f", звук: {sounds}" if sounds else ""))
-        say(f"Папка: {found.folder}" + (" (новая)" if found.new_folder else " (уже есть — докачается в неё)"))
+        if found.single:
+            say("Место в медиатеке: «Видео → Длинные видео»")
+        elif found.listing:
+            say(f"Сборок: {found.listing} — каждая своей папкой в «{found.folder}»")
+        else:
+            say(f"Папка: {found.folder}" + (" (новая)" if found.new_folder else " (уже есть — докачается в неё)"))
         poster_key = ""
+        art = {}
         if not stop_check():                     # the poster for the list, written with the description later
-            found.poster = I.poster_of(found.about or found.page, say=say, stop_check=stop_check)
+            from core import title_covers, video_download_covers
+            page = found.about or found.page
+            source = page.url if video_download_covers.anime_source(page.url, settings)[0] else address
+            anime_site, _alias = video_download_covers.anime_source(source, settings)
+            meta = I.video_meta.parse_page(page.html, page.url)
+            if not anime_site:
+                source = video_download_covers.metadata_address(source, meta)
+                anime_site, _alias = video_download_covers.anime_source(source, settings)
+            if anime_site:
+                if source != address and anime_site == "yummy":
+                    video_download_covers.remember_alias(address, _alias)
+                if source.startswith("local-anime:"):
+                    art = {"cover_source": source, "cover_meta": {key: meta[key] for key in
+                           ("title", "alt_titles", "type", "year", "ids") if key in meta}}
+                elif anime_site == "yummy":
+                    art = {"cover_source": video_download_covers.canonical_address(_alias)}
+                found.yummy_cover = True
+                found.cover_source = source
+                poster = video_download_covers.catalog_picture(source) if anime_site == "yummy" else None
+                if not poster and anime_site == "yummy" and page.origin == f"{video_dubs.NAME} (API)":
+                    official = I.poster_of(page, say=say, stop_check=stop_check)
+                    if official:
+                        video_download_covers.remember_catalog(source, official)
+                poster = poster or video_download_covers.anime_picture(
+                    source, settings, meta)[1]
+                if poster:
+                    found.poster = (poster[0], title_covers.picture_ext(poster[0]), "YummyAnime")
+            else:
+                found.poster = I.poster_of(page, say=say, stop_check=stop_check)
+                catalog_poster = video_download_covers.catalog_picture(page.url)
+                if catalog_poster:
+                    shape = I._picture(found.poster[0]) if found.poster else None
+                    if shape is None or not I.poster_rank(*shape[:2])[0]:
+                        data = catalog_poster[0]
+                        found.poster = (data, title_covers.picture_ext(data), "из каталога")
             if found.poster is not None:
-                from core import video_download_covers
                 poster_key = video_download_covers.remember(address, found.poster)
-        return {"found": found, "root": str(root), "address": address, "poster_key": poster_key}
+                if page.url != address:
+                    video_download_covers.remember(page.url, found.poster)
+                found.poster_key = poster_key
+        return {"found": found, "root": str(root), "address": address, "poster_key": poster_key, "art": art}
     failure = {"failed": _nothing(found, off=not video_sources.enabled(settings))}
+    listed = _list_offer(found, got)
+    if listed:
+        failure = {"failed": _list_words(listed), "offer_list": listed}
     if dub_failure:
         failure["history_error"] = dub_failure
     return failure
+
+
+def _list_offer(found, got) -> dict | None:
+    """(v5.44.239) {"items", "pages"} of a page that gives no video of its own but lists the site's videos."""
+    from core import video_listing
+    if found.files or found.frames or found.frame_site or not hasattr(got, "html"):
+        return None
+    return video_listing.offer(got)
+
+
+def _list_words(listed: dict) -> str:
+    pages = f" на {listed['pages']} страницах" if listed["pages"] > 1 else ""
+    return (f"Своего видео на странице нет — это список видео сайта: {listed['items']} на этой странице{pages}. "
+            "Скачать их все — «Найти все видео списка».")
+
+
+def _find_listing(address: str, get_page, root: Path, settings: dict, window, say, stop_check) -> dict:
+    """«Найти все видео списка»: every video of the list on the page and on its other pages (``video_listing``)."""
+    from core import video_download, video_listing
+    from core import video_meta_import as I
+    say("Все видео списка")
+    try:
+        got = get_page(say)
+    except I.Blocked as exc:
+        return {"failed": str(exc), "offer_saved_page": True}
+    except I.MetaImportError as exc:
+        return {"failed": video_download.failure_text(exc)}
+    if not hasattr(got, "html"):
+        return {"failed": "По ссылке — сам видеофайл, а не список видео"}
+
+    def fetch(other: str):
+        return I.page_from_url(other, progress=lambda _text: None, window_fetch=window,
+                               media_origin=getattr(got, "media_origin", ""),
+                               public_media_only=getattr(got, "public_media_only", False))
+    found = video_listing.find(got, root, say=say, stop=stop_check, fetch=fetch)
+    if stop_check():
+        return {"stopped": True}
+    if found is None:
+        return {"failed": "На странице нет списка видео: ссылок на страницы видео с картинками меньше трёх"}
+    if not found.files:
+        return {"failed": "На страницах списка видео не нашлось — если сайт показывает их только после входа, "
+                          "передайте программе cookies сайта (кнопка расширения или «Сайты → Cookies»)"}
+    videos = len(found.files)
+    say(f"Нашлось видео: {videos}, сборок: {found.listing} — каждая своей папкой в «{found.folder}»")
+    return {"found": found, "root": str(root), "address": address, "poster_key": "", "art": {}}
 
 
 def _has_embeds() -> bool:
@@ -330,7 +457,9 @@ def _embeds(found, say, stop_check) -> bool:
     except ImportError:                          # the public copy: the players' code is not in it
         return False
     try:
-        return video_embeds.fill(found, say=say, stop=stop_check)
+        from webui.pages.videos import _render_player_buttons, _render_player_source
+        return video_embeds.fill(found, say=say, stop=stop_check, render_buttons=_render_player_buttons,
+                                 render_source=_render_player_source)
     except Exception as exc:  # noqa: BLE001 - a player of another site that breaks the reading: the page as it was
         _LOG.warning("other sites' players not read: %s: %s", type(exc).__name__, exc)
         say(f"Плееры других сайтов не прочитались: {exc}")
@@ -340,39 +469,52 @@ def _embeds(found, say, stop_check) -> bool:
 def _nothing(found, elsewhere: str = "", *, off: bool = False, advice: bool = True) -> str:
     """Why a page gave no file, in words (``elsewhere`` — why the title's episodes are not on AniLiberty either)."""
     if not (found.frame_site or found.frames or found.hidden):
-        if elsewhere:
-            return elsewhere
         if found.streams:
-            return "Видео на странице идёт потоком DASH (.mpd) — такие программа не скачивает"
-        return "На странице нет ссылок на видеофайлы и страниц серий — это точно страница тайтла?"
-    if found.frames or not found.hidden:
-        where = f" ({', '.join(found.frames[:3])})" if found.frames else ""
-        text = (f"Видео на этой странице показывает плеер другого сайта{where}: он прячет, откуда берётся файл, — "
-                "оттуда программа не скачивает.")
+            return "На странице найден поток, но получить запись не удалось." + (
+                f" {elsewhere}" if elsewhere else "")
+        asked = getattr(found, "asked_installed", "")
+        return elsewhere or "На странице нет ссылок на видеофайлы или отдельные серии." + (
+            f" {asked.rstrip('.')}." if asked else _ytdlp_hint())       # (its words name yt-dlp or the site)
+    if found.frames == ["JAVCL"]:
+        text = "На странице JAVCL найдены кнопки выбора сервера. Получить адрес плеера через них не удалось."
+    elif found.frame_errors:
+        reasons = [f"{host} — {found.frame_errors[host]}" if host in found.frame_errors else host
+                   for host in found.frames]
+        text = "Плееры найдены. Получить файл или поток не удалось. " + ", ".join(reasons) + "."
+    elif found.frames or not found.hidden:
+        where = f" ({', '.join(found.frames)})" if found.frames else ""
+        text = f"На странице есть плеер другого сайта{where}. Найти в нём доступный файл или поток не удалось."
     else:                                            # its own player hides the files: coded (Playerjs «#…») or
-        text = ("Плеер страницы прячет адреса видео (они зашифрованы, или вместо них стоят заглушки) — такие "  # placeholders
-                "видео программа не скачивает.")                                                                 # (Jut.su)
+        text = "Вместо прямой ссылки на видео плеер указал код или заглушку."
     if elsewhere:
-        text += f" {elsewhere}."
-    elif off and (found.frame_site or found.frames):  # a title another site's player shows: AniLiberty may have it
-        text += (" Серии такого тайтла программа может найти на AniLiberty — это включается в «Настройки → "
-                 "Видео».")
+        text += f" {elsewhere.rstrip('.')}."
+    elif off and (found.frame_site or (found.frames and not found.frame_errors and found.frames != ["JAVCL"])):
+        text += " Для аниме поиск серий на AniLiberty включается в «Настройки → Видео»."
+    if advice:
+        text += _ytdlp_hint()
     return text + " Описание и постер можно взять: «Описание с сайта» на странице сериала" if advice else text
+
+
+def _ytdlp_hint() -> str:
+    """(v5.44.235) The way of last resort is not installed — said where a page gave nothing ("" — it is there)."""
+    try:
+        from core import video_embeds, video_extractor_cli  # noqa: F401 - the public copy has no players' code
+    except ImportError:
+        return ""
+    if video_extractor_cli.available():
+        return ""
+    return " Для сайтов, которые программа сама не читает, можно поставить yt-dlp: «Настройки → Скачивание»."
 
 
 def find_url(req: Request) -> Response:
     from core import video_meta_import as I
-    from webui.pages.videos import _window_fetch
     try:
         address = I.check_url(str(req.json().get("url") or ""))
     except I.MetaImportError as exc:
         return Response.json({"ok": False, "error": str(exc)}, 400)
-    window = _window_fetch()
-
-    def get_page(say):
-        say(f"Страница: {address}")
-        return I.page_from_url(address, progress=say, window_fetch=window)
-    return _start_find(req, "Поиск серий", get_page, address)
+    if req.json().get("list"):                   # (v5.44.239) «Найти все видео списка»
+        return _start_find(req, "Все видео списка", None, address, listing=True)
+    return _start_find(req, "Поиск серий", None, address)
 
 
 def find_file(req: Request) -> Response:
@@ -386,7 +528,9 @@ def find_file(req: Request) -> Response:
 
     def get_page(say):
         say(f"Сохранённая страница: {name} ({len(body) // 1024} КБ)")
-        return I.page_from_file(name, body)
+        page = I.page_from_file(name, body)
+        page.public_media_only = True
+        return page
     return _start_find(req, "Поиск серий в сохранённой странице", get_page)
 
 
@@ -396,17 +540,22 @@ def _found_of(task):
 
 
 def find_state(req: Request) -> Response:
-    from core import page_jobs
+    from core import page_jobs, video_follow
     task = page_jobs.current(FIND)
     if task is None:
         return Response.json({"ok": True, "status": "idle"})
     state = {"ok": True, **task.snapshot(after=req.int_arg("after", 0, lo=0))}
+    if task.status == "failed" and isinstance(task.result, dict) and task.result.get("offer_saved_page"):
+        state["offer_saved_page"] = True
+    if task.status == "failed" and isinstance(task.result, dict) and task.result.get("offer_list"):
+        state["offer_list"] = dict(task.result["offer_list"])
     kept = _found_of(task)
     if kept is not None:
         state["found"] = kept["found"].public(Path(kept["root"]))
         # (v5.44.142) the address asked and how long ago the list came: «Скачать серии…» of a series' page takes a
         # list of its own page found a moment ago as it is (what is in the folder is looked at anew above)
         state["address"] = str(kept.get("address") or "")
+        state["found"]["follow"] = video_follow.state(kept["found"], state["address"])
     if task.finished_at:
         state["age"] = int(max(0.0, time.time() - task.finished_at))
     return Response.json(state)
@@ -414,16 +563,57 @@ def find_state(req: Request) -> Response:
 
 def find_poster(req: Request) -> Response:
     """The poster of the title the last «Найти серии» found (``find`` — its number: a list of before has none)."""
-    from core import page_jobs
+    from core import page_jobs, video_download_covers
     task = page_jobs.current(FIND)
     kept = _found_of(task)
-    poster = kept["found"].poster if kept is not None and req.arg("find") == str(task.id) else None
+    if kept is None or req.arg("find") != str(task.id):
+        return Response.not_found("Постера нет")
+    found = kept["found"]
+    address = str(kept.get("address") or "")
+    source = (found.about or found.page).url
+    if not video_download_covers.anime_source(source, req.settings)[0]:
+        source = address
+    art = kept.get("art") or {}
+    anime, official = video_download_covers.anime_picture(art.get("cover_source") or source,
+                                                         req.settings, art.get("cover_meta"))
+    if anime:
+        from webui.pages.covers import series_picture
+        selected = series_picture(source, cache_only=True) or official
+        if selected:
+            return Response(200, selected[0], selected[1], {"Cache-Control": "no-store"})
+        missing = Response.not_found("Постера нет")
+        missing.headers["Cache-Control"] = "no-store"
+        return missing
+    poster = found.poster
     if not poster:
         return Response.not_found("Постера нет")
     data, ext, _where = poster
     kinds = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
              ".gif": "image/gif", ".avif": "image/avif", ".bmp": "image/bmp"}
     return Response(200, bytes(data), kinds.get(str(ext).lower(), "image/jpeg"), {"Cache-Control": "private, max-age=600"})
+
+
+def follow(req: Request) -> Response:
+    from core import page_jobs, video_dubs, video_follow
+
+    body = req.json()
+    task = page_jobs.current(FIND)
+    kept = _found_of(task)
+    if kept is None or str(body.get("find") or "") != str(task.id):
+        return Response.json({"ok": False, "error": "Список серий устарел — найдите тайтл ещё раз"}, 409)
+    voices = body.get("voices")
+    quality = str(body.get("quality") or "")
+    if not isinstance(voices, list) or (quality and quality not in video_dubs.QUALITIES):
+        return Response.json({"ok": False, "error": "Проверьте выбор озвучек и качества"}, 400)
+    try:
+        value = video_follow.subscribe(kept["found"], str(kept.get("address") or ""), voices, quality,
+                                       bool(body.get("merge")) and found_merges(kept))
+    except ValueError as exc:
+        return Response.json({"ok": False, "error": str(exc)}, 400)
+    except OSError as exc:
+        _LOG.warning("video subscription was not saved: %s", exc)
+        return Response.json({"ok": False, "error": "Не удалось сохранить подписку на серии"}, 409)
+    return Response.json({"ok": True, "follow": value})
 
 
 # ── «Скачать» ─────────────────────────────────────────────────────────────────────────
@@ -459,13 +649,13 @@ def download(req: Request) -> Response:
     def work(say, stop_check):
         offered = [_file_pair(remote) for remote in found.files] if saved else []
         result = video_download.download(found, chosen, root, say=say, stop_check=stop_check, quality=quality,
-                                         merge=merge, repicture=repicture, planned=planned)
+                                         merge=merge, repicture=repicture, planned=planned, settings=req.settings)
         return _with_retry(result, saved, offered, chosen)
 
     title = found.title or found.folder.name
     label = f"Скачать с сайта: «{title}»"
     admitted = _schedule(label, saved, work, shown, about=task.id, title=title, chosen=chosen, found=found,
-                         poster_key=str(kept.get("poster_key") or ""))
+                         poster_key=str(kept.get("poster_key") or ""), art=kept.get("art"))
     if admitted is not None:
         return Response.json({"ok": True, **admitted}, 200 if admitted.get("ok", True) else 409)
     run = _job(saved, work, shown)
@@ -490,7 +680,7 @@ def download(req: Request) -> Response:
 
 # ── the downloads kept between runs of the program ────────────────────────────────────
 def _schedule(label: str, saved: dict | None, work, shown: dict | None, *, about, title: str, chosen: list,
-              found=None, restored: bool = False, poster_key: str = "") -> dict | None:
+              found=None, restored: bool = False, poster_key: str = "", art: dict | None = None) -> dict | None:
     import hashlib
     from types import SimpleNamespace
     from core import content_marks, download_scheduler, video_download
@@ -509,7 +699,7 @@ def _schedule(label: str, saved: dict | None, work, shown: dict | None, *, about
         dedupe=dedupe, replace_waiting=not restored,
         presentation={"title": title, "find": about, "count": len((saved or {}).get("files", chosen)),
                       "chosen": list(chosen), "url": address if durable else "", "hentai": hentai,
-                      "poster_key": poster_key})
+                      "poster_key": poster_key, **(art or {})})
 
 
 def _keep_file() -> Path:
@@ -526,11 +716,18 @@ def _saved_of(address: str, found, chosen: list, quality: str, merge: bool, repi
         return None
     files = [list(_file_pair(found.files[n])) for n in chosen if 0 <= n < len(found.files)]
     return {"address": address, "title": found.title or found.folder.name, "files": files, "quality": quality,
-            "merge": bool(merge), "repicture": bool(repicture)}
+            "merge": bool(merge), "repicture": bool(repicture),
+            "series_offer": len(found.files) > 1 or getattr(found, "single", None) is False,
+            **({"listing": True} if getattr(found, "listing", 0) else {})}
 
 
 def _file_pair(remote) -> tuple[str, str]:
     return remote.group or "", remote.title or remote.name
+
+
+def _saved_pairs(files: list) -> tuple:
+    return tuple(dict.fromkeys(tuple(pair) for pair in files if isinstance(pair, list) and len(pair) == 2
+                               and all(isinstance(name, str) for name in pair)))
 
 
 def _retry_record(saved: dict, pairs, *, aliases: bool = False) -> dict:
@@ -541,12 +738,17 @@ def _retry_record(saved: dict, pairs, *, aliases: bool = False) -> dict:
         retry["match_aliases"] = True
     if saved.get("library_series"):
         retry["library_series"] = saved["library_series"]
+    if saved.get("series_offer"):
+        retry["series_offer"] = True
+    if saved.get("listing"):
+        retry["listing"] = True
     return retry
 
 
 def _with_retry(result: dict, saved: dict | None, offered: list, chosen: list, *, missing: tuple = (),
                 matched: dict | None = None, aliases: bool = False) -> dict:
     """Keep only explicitly chosen, unfinished files. Picture donors are selected afresh by the merger."""
+    from core.video_download import failure_item, restorable_address
     if not saved:
         return result
     states = result.get("states") or {}
@@ -565,9 +767,13 @@ def _with_retry(result: dict, saved: dict | None, offered: list, chosen: list, *
             pair = offered[n]
             if identities[pair] == 1:
                 pairs.append(originals.get(n, pair))
-    if pairs:
+    if pairs and restorable_address(saved.get("address") or ""):
         result["retry"] = _retry_record(saved, pairs, aliases=aliases)
     if missing:
+        details = list(result.get("fails") or [])
+        details.extend(failure_item(title, group, "в текущем списке источника нет однозначного совпадения")
+                       for group, title in missing)
+        result["fails"] = details
         result["failed_files"] = int(result.get("failed_files") or 0) + len(missing)
     return result
 
@@ -716,14 +922,28 @@ def _job(saved: dict | None, work, shown: dict | None = None, *, scheduled: bool
             result = work(say, stop_check)
             return result
         except Exception as exc:
-            from core.video_download import restorable_address
-            if not saved or not saved.get("files") or not restorable_address(saved.get("address") or ""):
-                raise
             import traceback
-            say(traceback.format_exc()[-2000:])
-            result = {"failed": f"{type(exc).__name__}: {exc}",
-                      "retry": _retry_record(saved, map(tuple, saved["files"]),
-                                             aliases=not saved.get("history_retry") or bool(saved.get("match_aliases")))}
+            from core.video_download import restorable_address
+            # Keep only code locations. Source lines, exception arguments and absolute paths may contain private data.
+            frames = []
+            for frame, line in traceback.walk_tb(exc.__traceback__):
+                module = frame.f_globals.get("__name__", "")
+                if isinstance(module, str) and re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", module):
+                    frames.append(f"{module}, строка {line}")
+            reason = type(exc).__name__
+            if type(exc) is IndexError and exc.args == ("tuple index out of range",):
+                reason += ": tuple index out of range"
+            elif isinstance(exc, ConnectionError):
+                reason += ": потеря связи — проверьте подключение и повторите загрузку"
+            elif isinstance(exc, TimeoutError):
+                reason += ": время ожидания истекло — повторите загрузку"
+            say("\n".join([reason, *frames[-16:]]))
+            result = {"failed": reason, "exception_frames": frames[-16:]}
+            if saved and restorable_address(saved.get("address") or ""):
+                pairs = _saved_pairs(saved.get("files") or [])
+                if pairs:
+                    aliases = not saved.get("history_retry") or bool(saved.get("match_aliases"))
+                    result["retry"] = _retry_record(saved, pairs, aliases=aliases)
             return result
         finally:
             leaving = not scheduled and stop_check() and not _USER_STOP.is_set()
@@ -837,10 +1057,11 @@ def _restore_work(record: dict, settings: dict):
     from core import video_download, video_dubs
     from webui.pages.videos import _window_fetch
     root, why = _root(settings)
+    if record.get("follow_token"):
+        return lambda say, stop_check: _follow_work(record, settings, root, why, say, stop_check)
     history_retry = bool(record.get("history_retry"))
     aliases = not history_retry or bool(record.get("match_aliases"))
-    wanted = tuple(dict.fromkeys(tuple(pair) for pair in record["files"] if isinstance(pair, list) and len(pair) == 2
-                                and all(isinstance(name, str) for name in pair)))
+    wanted = _saved_pairs(record["files"])
     retry = {"retry": _retry_record(record, wanted, aliases=aliases)} if wanted and \
         video_download.restorable_address(record["address"]) else {}
     if root is None:
@@ -864,8 +1085,10 @@ def _restore_work(record: dict, settings: dict):
         else:
             context = retry
         got, matches, offered = {}, {}, []
+        series_only = bool(evidence or record.get("series_offer") or len(wanted) > 1)
         for attempt in range(1, FIND_TRIES + 1):  # the network just after a start (a VPN, the site) may not be up yet
-            got = _find_with(str(record["address"]), None, root, found_settings, window, say, stop_check)
+            got = _find_with(str(record["address"]), None, root, found_settings, window, say, stop_check, series_only,
+                             **({"listing": True} if record.get("listing") else {}))
             if got.get("found") is not None:
                 offered = [_file_pair(f) for f in got["found"].files]
                 if inferred:
@@ -905,7 +1128,8 @@ def _restore_work(record: dict, settings: dict):
         if not matches and not again:
             if stop_check():
                 return {"stopped": True, **retry}
-            return {"failed": "На странице не нашлись серии и озвучки из сохранённой очереди", **retry}
+            return _with_retry({"failed": "На странице не нашлись серии и озвучки из сохранённой очереди"},
+                               record, offered, [], missing=wanted, aliases=aliases)
         chosen = sorted(matches.values())
         missing = tuple(pair for pair in wanted if pair not in matches)
         if missing:                              # said, not dropped silently (owner, 05.11.2026)
@@ -924,9 +1148,64 @@ def _restore_work(record: dict, settings: dict):
                     _CURRENT["shown"] = _shown_of(str(record["address"]), found, places, quality, merge)
         result = video_download.download(found, chosen, root, say=say, stop_check=stop_check, quality=quality,
                                          merge=merge, start_paused=bool(record.get("paused")), repicture=again,
-                                         planned=planned)
+                                         planned=planned, settings=settings)
         return _with_retry(result, record, offered, chosen, missing=missing, matched=matches, aliases=aliases)
     return work
+
+
+def _follow_work(record: dict, settings: dict, root, why: str, say, stop_check) -> dict:
+    from core import video_download, video_follow
+
+    if root is None:
+        return {"failed": why}
+    if stop_check() or not video_follow.begin(record, root):
+        return {"stopped": True}
+
+    try:
+        found = video_follow.offer(record, root, _find_settings(settings), say, stop_check)
+    except ValueError as exc:
+        return {"stopped": True} if stop_check() else {"failed": str(exc)}
+    if stop_check() or not video_follow.active(record):
+        return {"stopped": True}
+
+    chosen, complete, unavailable = video_follow.plan(record, found)
+    if unavailable:
+        say("Выбранных озвучек сейчас нет в списке или их названия совпадают: " + ", ".join(unavailable))
+    if chosen:
+        quality = record["quality"]
+        merge = bool(record["merge"] and found.after is not None)
+        with _QUEUE_LOCK:
+            _CURRENT["shown"] = _shown_of(record["address"], found, chosen, quality, merge)
+        result = video_download.download(found, chosen, root, say=say, stop_check=stop_check, quality=quality,
+                                         merge=merge, start_paused=bool(record.get("paused")), settings=settings)
+        if result.get("stopped") or stop_check():
+            return result
+        video_download._look_at_folder(found.folder, found.files, found.had)
+        _, complete, _ = video_follow.plan(record, found)
+    else:
+        say("Новых доступных серий в выбранных озвучках нет")
+        result = {"done": 0, "whole": 0}
+    if complete:
+        video_follow.finish(record)
+        say("Тайтл завершён, все серии выбранных озвучек уже в папке")
+    return result
+
+
+def queue_follow_due(settings: dict) -> None:
+    from core import download_scheduler, page_jobs, video_follow
+
+    current = page_jobs.current(GET)
+    if (current is not None and current.running) or restoring_public() or legacy_queue_busy():
+        return
+    schedule = download_scheduler.snapshot()
+    if schedule.get("active") or schedule.get("next"):
+        return
+    root, _ = _root(settings)
+    if root is None:
+        return
+    record = video_follow.due(root)
+    if record is not None:
+        _enqueue_retry(settings, record)
 
 
 def restore_scheduled(record: dict, settings: dict):
@@ -1005,7 +1284,8 @@ def _enqueue_retry(settings: dict, record: dict) -> dict:
     import hashlib
     from core import page_jobs
     title = record["title"]
-    label = f"Скачать с сайта: «{title}»"
+    action = "Новые серии" if record.get("follow_token") else "Скачать с сайта"
+    label = f"{action}: «{title}»"
     about = "retry:" + hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
     admitted = _schedule(label, record, None, None, about=about, title=title, chosen=[], restored=True)
     if admitted is not None:
@@ -1156,6 +1436,7 @@ def found_merges(kept: dict) -> bool:
 
 def download_state(req: Request) -> Response:
     from core import page_jobs, video_download
+    from webui import content_mode
     task = page_jobs.current(GET)
     soon = restoring_public()
     if task is None:
@@ -1172,6 +1453,9 @@ def download_state(req: Request) -> Response:
         state["states"] = dict(result.get("states") or {})
         state["summary"] = {k: result.get(k) for k in ("done", "whole", "failed_files", "stopped", "merged") if k in result}
     series = str(result.get("series") or "")
+    card_id = result.get("card_id")
+    if type(card_id) is int and card_id > 0 and content_mode.long_videos_shown():
+        state["card_id"] = card_id
     root = Path(V.video_root(req.settings))
     if series and root.is_dir() and V.LIBRARY.get(str(root), series) is not None:
         state["series_url"] = f"/videos/s/{series}"

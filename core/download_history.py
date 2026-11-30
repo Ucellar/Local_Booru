@@ -111,7 +111,39 @@ def entries(now: float | None = None) -> list:
     now = time.time() if now is None else now
     with _LOCK:
         items = _fresh(_read(), now)
-    return sorted(items, key=_order, reverse=True)
+    return sorted((_legacy_video_details(item) for item in items), key=_order, reverse=True)
+
+
+def _legacy_video_details(entry: dict) -> dict:
+    """Show what this attempt kept. A link to its expired task log cannot supply the old error."""
+    if entry.get("kind") != "video":
+        return entry
+    said = str(entry.get("said") or "")
+    old_fails = entry.get("fails") or []
+    generic = not old_fails and said in ("Не скачалось: Ни один файл не скачался — причины в журнале выше",
+                                         "Не скачалось: причина в журнале")
+    placeholder = (isinstance(old_fails, list) and len(old_fails) == 1 and isinstance(old_fails[0], dict)
+                   and old_fails[0].get("why") == "причины — в журнале скачивания")
+    if not (generic or placeholder):
+        return entry
+    from core.video_download import failure_item
+    reason = "причина не сохранилась"
+    retry = entry.get("retry")
+    pairs = retry.get("files") if isinstance(retry, dict) else None
+    pairs = pairs if isinstance(pairs, list) else []
+    if generic:
+        said = "Ни один файл не скачался."
+    # A stop or an extra picture donor can leave different sets in the count and the retry list.
+    count = re.fullmatch(r"Не скачались файлы: (\d+)", str(old_fails[0].get("label") or "")) if placeholder else None
+    same_files = generic or (count and int(count[1]) == len(pairs))
+    if pairs and same_files and entry.get("sign") != "stop":
+        fails = [failure_item(pair[1], pair[0], reason) for pair in pairs[:MAX_FAILS]
+                 if isinstance(pair, list) and len(pair) == 2 and all(isinstance(part, str) for part in pair)]
+    else:
+        fails = []
+    if not fails:
+        said = said.rstrip(". ") + ". Причина не сохранилась."
+    return {**entry, "said": said, "fails": fails}
 
 
 def _order(entry: dict) -> tuple:
@@ -121,7 +153,9 @@ def _order(entry: dict) -> tuple:
 
 
 def title_key(entry: dict) -> str:
-    """Whose download a line is: the kind of the download and its title, as it is written (without the case)."""
+    """Group standalone clips by their library card, other downloads by their kind and title."""
+    if entry.get("kind") == "video" and entry.get("card_id"):
+        return f"video-card|{entry['card_id']}"
     return f"{entry.get('kind') or ''}|{str(entry.get('title') or '').strip().casefold()}"
 
 
@@ -465,11 +499,15 @@ def _galleries_ended(task, result: dict) -> None:
 
 
 def _video_ended(task, result: dict) -> None:
-    from core.video_download import restorable_address
+    from core.video_download import failure_text, restorable_address
 
     title = re.sub(r"^Скачать с сайта:\s*", "", str(task.label or "")).strip()
     title = title[1:-1] if title.startswith("«") and title.endswith("»") else title
-    folder = str(result.get("folder") or "")
+    card_id = result.get("card_id")
+    folder = "" if card_id is not None else str(result.get("folder") or "")
+    destination = {"folder": folder, "series": str(result.get("series") or "")}
+    if type(card_id) is int and card_id >= 0:
+        destination["card_id"] = card_id
     url = ""
     if folder:
         try:
@@ -491,12 +529,16 @@ def _video_ended(task, result: dict) -> None:
         retry = {"url": url} if url else None
         if manual and retry:
             retry["choose"] = True
-    if task.status == "failed" and not result.get("done"):
-        detail = result.get("history_error") or task.error or result.get("failed") or "причина в журнале"
+    fails = [{"label": failure_text(f["label"])[:283], "why": failure_text(f["why"])[:550]}
+             for f in (result.get("fails") or [])[:MAX_FAILS]
+             if isinstance(f, dict) and f.get("label") and f.get("why")]
+    if task.status == "failed" and not result.get("done") and not fails:
+        detail = result.get("history_error") or task.error or result.get("failed") or "причина не сохранилась"
+        frames = [{"label": "Стек", "why": line} for line in reversed(result.get("exception_frames", ()))]
         add({"kind": "video", "what": "Видео", "title": title, "sign": "fail",
-             "said": "Не скачалось: " + _clean(detail),
-             "fails": [], "retry": retry,
-             "folder": folder, "series": str(result.get("series") or ""), "url": url})
+             "said": "Не скачалось: " + failure_text(detail)[:300],
+             "fails": frames, "retry": retry,
+             **destination, "url": url})
         return
     done, whole = int(result.get("done") or 0), int(result.get("whole") or 0)
     failed = int(result.get("failed_files") or 0)
@@ -510,12 +552,13 @@ def _video_ended(task, result: dict) -> None:
         bits.append("озвучки собраны в общие файлы серий")
     said = ("Остановлено: " + bits[0][:1].lower() + bits[0][1:] if stopped else bits[0]) + \
         "".join(", " + b for b in bits[1:]) + "."
-    sign = "stop" if stopped else "part" if failed and done else "fail" if failed else "ok"
-    fails = [{"label": f"Не скачались файлы: {failed}", "why": "причины — в журнале скачивания"}] if failed else []
+    if failed and not (done or whole or stopped):
+        said = f"{agree(failed, NOT_GOT_FILES).capitalize()} {plural(failed, FILES)}."
+    sign = "stop" if stopped else "part" if failed and (done or whole) else "fail" if failed else "ok"
     if not (failed or stopped):
         retry = None
     add({"kind": "video", "what": "Видео", "title": title, "sign": sign, "said": said, "fails": fails, "retry": retry,
-         "folder": folder, "series": str(result.get("series") or ""), "url": url})
+         **destination, "url": url})
 
 
 def _subs_ended(job) -> None:

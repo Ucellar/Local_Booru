@@ -36,6 +36,7 @@ from webui.server import Request, Response
 PER_PAGE = 60
 SHELF = 10
 SECTIONS = (("all", "Вся манга", "/m/manga"), ("feed", "Лента", "/m/manga/feed"),     # (v5.44.105) the sites'
+            ("list", "Мой список", "/m/manga/list"),      # (v5.44.232) the titles marked
             ("tags", "Теги", "/m/manga/tags"),
             ("artists", "Артисты", "/m/manga/artists"), ("characters", "Персонажи", "/m/manga/characters"),
             ("parodies", "Пародии", "/m/manga/parodies"), ("random", "Случайная", "/m/manga/random"))
@@ -304,6 +305,13 @@ def title_page(req: Request) -> Response:
                   if where["started"] and where["said"] != "Читать снова" else "")
                + (f'<a class="m-button m-quiet" href="{esc(more)}" data-title-page>Докачать</a>' if more else "")
                + "</div>")
+    if manga.is_series:             # (v5.44.234) «Взять с собой»: its chapters, or the manga of one part itself
+        was_read = set(M.PROGRESS.title(top.id)["read"])
+        take = [{"href": f"/m/manga/r/{c.id}", "label": c.title, "read": c.id in was_read} for c in manga.chapters
+                if c.pages]
+    else:
+        take = [{"href": f"/m/manga/r/{manga.id}", "label": manga.title, "read": False}] if manga.pages else []
+    buttons += phone.take_box(top.title if series else manga.title, "manga", take)
     if manga.is_series:             # (v5.44.126) the chapters of the phone's «Манхва»: the newest first, the order
         state = M.PROGRESS.title(top.id)
         extra = (f'<div class="m-sub-line"><h2 class="m-sub">Главы <span>{len(manga.chapters)}</span></h2>'
@@ -334,7 +342,8 @@ def title_page(req: Request) -> Response:
     body = (f'{hero}{buttons}{mark}{_tag_rows(manga)}{facts_list}{extra}{related}')
     return _page(req, manga.title, body, back=f"/m/manga/g/{series.id}" if series else "/m/manga",
                  heading="Вся манга" if not series else series.title,
-                 scripts=("manhwa",) if manga.is_series else ())      # the ticks and the order: manhwa.js
+                 scripts=("manhwa", phone.TAKE_SCRIPT) if manga.is_series else (phone.TAKE_SCRIPT,))  # manhwa.js:
+    #                                                                       the ticks and the order
 
 
 def _chapter_rows(series: M.Manga, state: dict) -> str:

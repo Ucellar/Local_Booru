@@ -7,11 +7,42 @@ truncated file pretending to be a finished download.
 """
 from __future__ import annotations
 
+import errno
 import os
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 from core.stability import swallow
+
+
+def publish_new_file(source: Path, target: Path) -> None:
+    """Atomically publish a complete sibling file, failing if anyone has already taken the target name."""
+    if os.name == "nt":
+        source.rename(target)  # Windows rename never replaces an existing file.
+    else:
+        os.link(source, target)
+        with swallow("file_safety.remove_published_staging_file"):
+            source.unlink()
+
+
+@contextmanager
+def exclusive_work_file(lock_path: Path):
+    """Hold an inter-process lock for a resumable download. Closing the handle releases it after a crash."""
+    with lock_path.open("a+b") as handle:
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise BlockingIOError(errno.EAGAIN, "Этот файл уже скачивается") from exc
+            raise
+        yield
 
 
 def _part_path(destination: str | Path) -> Path:
@@ -21,6 +52,10 @@ def _part_path(destination: str | Path) -> Path:
 
 def _replace_after_flush(part: Path, destination: Path) -> None:
     os.replace(str(part), str(destination))
+    _sync_parent(destination)
+
+
+def _sync_parent(destination: Path) -> None:
     try:
         # Best effort: make the directory entry durable on platforms that allow it.
         flags = getattr(os, "O_DIRECTORY", 0)
@@ -45,15 +80,20 @@ def fsync_path(path: str | Path) -> None:
 
 
 def atomic_write_bytes(destination: str | Path, data: bytes) -> Path:
+    """``data`` as ``destination``, whole or not at all.  (v5.44.204) Each writer has a part file of its own (two
+    threads writing one cache — the gallery's tag counts — took the same ``.part``: on Windows «[WinError 32] файл занят
+    другим процессом», 23.11.2026), and the swap waits a little while Windows holds the file (an antivirus)."""
+    import threading
     dest = Path(destination)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    part = _part_path(dest)
+    part = dest.with_name(f"{dest.name}.{os.getpid()}.{threading.get_ident()}.part")
     try:
         with part.open("wb") as fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        _replace_after_flush(part, dest)
+        _replace_retrying(part, dest)
+        _sync_parent(dest)
         return dest
     except Exception:
         with swallow("file_safety.cleanup_partial_write"):
@@ -201,6 +241,13 @@ def _read_text_retrying(path: Path) -> str | None:
             last = exc
             time.sleep(0.1)
     raise last if last is not None else OSError(f"cannot read {path}")
+
+
+def replace_retrying(src: str | Path, dst: str | Path) -> None:
+    """(v5.44.204) ``os.replace(src, dst)`` for a small file of the program's state, waiting a little while ``dst`` is
+    held open by someone on Windows — an antivirus, the indexer, a reader of the file: «[WinError 5] Отказано в
+    доступе» once was a lost save (``webui/prefs.save``, 12.11.2026)."""
+    _replace_retrying(Path(src), Path(dst))
 
 
 def _replace_retrying(src: Path, dst: Path) -> None:

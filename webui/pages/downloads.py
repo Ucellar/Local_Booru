@@ -52,6 +52,7 @@ RUNNING = ("starting", "running", "stopping")
 BIG = 10 ** 9                       # «after» of a journal: no lines
 DONE_SHOWN = 8                      # titles of «Готово» shown before «Вся история за 7 дней»
 FAILS_SHOWN = 6                     # what did not come, named under a line of «Готово»
+FAIL_NAMES = 5                      # (v5.44.217) one reason of many files: so many of them named on its one line
 EARLIER_SHOWN = 12                  # a title's earlier downloads named under its last one
 DOWNLOADS = ("скачивание", "скачивания", "скачиваний")
 CHECKS = ("проверка", "проверки", "проверок")
@@ -697,7 +698,10 @@ def _board(phone: bool) -> str:
         <ol class="dl-queue"></ol>
       </section>
       <section class="dl-panel dl-done-panel" aria-labelledby="dl-done-title">
-        <h2 id="dl-done-title">Готово <small>что пришло и что нет — последнее по каждому тайтлу</small></h2>
+        <h2 id="dl-done-title">История загрузок <small>последняя попытка по каждому тайтлу за 7 дней</small></h2>
+        <label>Показать <select data-done-filter><option value="">Все результаты</option>
+          <option value="attention">Ошибки, частичные и остановленные</option>
+          <option value="ok">Успешные</option></select></label>
         <ol class="dl-done"></ol>
         <p class="dl-empty dl-done-empty" hidden>За последние 7 дней загрузок не было.</p>
         <button type="button" class="dl-link dl-more" data-done-all hidden>Вся история за 7 дней</button>
@@ -807,10 +811,17 @@ def _scheduled_row(item: dict, settings: dict, sfw: bool, live: dict | None = No
         return _hide_row(row)
     if kind == "video" and (item.get("url") or item.get("poster_key") or item.get("find")):
         from core.title_covers import version
+        from core import video_download_covers
         chosen = version()
+        address = str(item.get("cover_source") or item.get("url") or "")
+        anime, _alias = video_download_covers.anime_source(address, settings)
+        if anime:
+            chosen = f"{chosen}-yummy-{video_download_covers.anime_stamp(address)}"
         row["cover"] = f"/api/downloads/steam-cover?id={item['id']}" + (f"&v={chosen}" if chosen else "")
     elif not row["cover"] and kind == "manhwa" and item.get("find"):
-        row["cover"] = f"/api/downloads/steam-cover?id={item['id']}"
+        from core.title_covers import version
+        chosen = version()                          # a cover chosen: another address (the old one is kept a while)
+        row["cover"] = f"/api/downloads/steam-cover?id={item['id']}" + (f"&v={chosen}" if chosen else "")
     return row
 
 
@@ -886,7 +897,7 @@ def _entry_hidden(entry: dict, settings: dict) -> bool:
     """A line of «Готово» hidden by «SFW»: nhentai, the gallery's world, the manga and manhwa of hentai (as their
     downloads are judged — a mark by hand later too), a video of hentai."""
     kind = entry.get("kind")
-    if kind in ("manga", "grab", "subs") or entry.get("gallery"):
+    if kind in ("manga", "grab", "subs") or entry.get("gallery") or (kind == "video" and "card_id" in entry):
         return True
     if entry.get("hentai"):
         return True
@@ -921,9 +932,47 @@ def _entry_hidden(entry: dict, settings: dict) -> bool:
     return False
 
 
-def _earlier(entries: list, hidden: bool, now: float) -> dict:
-    """(v5.44.151) A title's downloads before its last one, for the fold under it: {"words": «Раньше — ещё 3
-    скачивания за 7 дней (1 — не полностью)», "lines": [{"sign", "when", "what"}]} — {} when there were none."""
+def _failure_lines(entry: dict) -> list[str]:
+    """What did not come, a line each — (v5.44.217; owner, 25.11.2026: «и что за это пиздец») one line for a reason
+    three or more of them share (the chapters ReadManga refused: six lines of the same words), in their order."""
+    fails = entry.get("fails") or []
+    shared: dict = {}
+    for f in fails:
+        why = str(f.get("why") or "")
+        if why:
+            shared.setdefault(why, []).append(str(f.get("label") or ""))
+    lines, told, said = [], 0, set()
+    for f in fails:
+        if len(lines) >= FAILS_SHOWN:
+            break
+        label, why = str(f.get("label") or ""), str(f.get("why") or "")
+        if why and len(shared[why]) >= 3:
+            if why in said:
+                continue
+            said.add(why)
+            names = shared[why]
+            more = f" и ещё {len(names) - FAIL_NAMES}" if len(names) > FAIL_NAMES else ""
+            lines.append(f"{', '.join(names[:FAIL_NAMES])}{more} — {why}")
+            told += len(names)
+        else:
+            lines.append(f"{label} — {why}" if why else label)
+            told += 1
+    if len(fails) > told:
+        lines.append(f"…и ещё {len(fails) - told}")
+    return lines
+
+
+def _hidden_summary(entry: dict) -> str:
+    if entry.get("kind") == "video":
+        # A site error can mention a title or a studio in plain text.
+        return {"fail": "Скачивание не удалось.", "part": "Скачано частично.",
+                "stop": "Скачивание остановлено."}.get(entry.get("sign"), "Скачано.")
+    said = re.sub(r":\s*$", ".", str(entry.get("said") or ""))
+    return re.sub(r"«[^»]*»", "", said).strip()
+
+
+def _earlier(entries: list, settings: dict, sfw: bool, hidden: bool, now: float) -> dict:
+    """Earlier attempts for the title's «Раньше» section, with file errors for visible video downloads."""
     if not entries:
         return {}
     checks = all(x.get("kind") == "subs" or x.get("summary") for x in entries)
@@ -933,11 +982,13 @@ def _earlier(entries: list, hidden: bool, now: float) -> dict:
         words += f" ({amiss} — не полностью)" if not checks else f" ({amiss} — с ошибками)"
     lines = []
     for entry in entries[:EARLIER_SHOWN]:
-        said = re.sub(r":\s*$", ".", str(entry.get("said") or ""))
-        if hidden:
-            said = re.sub(r"«[^»]*»", "", said).strip()
+        hide = hidden or (sfw and _entry_hidden(entry, settings))
+        said = _hidden_summary(entry) if hide else re.sub(r":\s*$", ".", str(entry.get("said") or ""))
         when = _when(float(entry.get("at") or 0), now) + (" · ночная проверка" if entry.get("night") else "")
-        lines.append({"sign": entry.get("sign") or "ok", "when": when, "what": said})
+        line = {"sign": entry.get("sign") or "ok", "when": when, "what": said}
+        if not hide and entry.get("kind") == "video" and entry.get("fails"):
+            line["fails"] = _failure_lines(entry)
+        lines.append(line)
     if len(entries) > EARLIER_SHOWN:
         lines.append({"sign": "", "when": "", "what": f"…и ещё {len(entries) - EARLIER_SHOWN}"})
     return {"words": words, "lines": lines}
@@ -946,14 +997,19 @@ def _earlier(entries: list, hidden: bool, now: float) -> dict:
 def _done_row(entry: dict, settings: dict, sfw: bool, now: float, earlier: list | None = None) -> dict:
     from webui.pages.manhwa_get import HIDDEN, HIDDEN_KIND
     hidden = sfw and _entry_hidden(entry, settings)
-    fails = list(entry.get("fails") or [])
     retry = entry.get("retry") if isinstance(entry.get("retry"), dict) else None
     tool = None
+    retry_files = []
     if entry.get("kind") == "video":
         if not hidden and not entry.get("summary") and entry.get("sign") in ("part", "fail", "stop"):
             count = _video_retry_count(retry)
             label = f"Повторить не скачавшееся ({count})" if count else "Повторить"
             tool = {"label": label, "id": entry["id"]}
+            if count:
+                from core.video_download import failure_item
+                retry_files = [{"index": index, "label": failure_item(pair[1], pair[0], "")["label"]}
+                                 for index, pair in enumerate(retry["files"])
+                                 if isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, str) for x in pair)]
     elif retry and entry.get("kind") in ("grab", "favorites"):
         tool = {"label": f"Докачать остальные ({int(retry.get('count') or 0)})", "id": entry["id"]}
     elif retry:
@@ -961,20 +1017,16 @@ def _done_row(entry: dict, settings: dict, sfw: bool, now: float, earlier: list 
         if count:
             tool = {"label": f"Повторить не скачавшееся ({count})", "id": entry["id"]}
     can_open = entry.get("kind") in ("manhwa", "video", "manga") and not entry.get("summary") and \
-        bool(entry.get("folder") or entry.get("series") or entry.get("folders"))
+        bool(entry.get("folder") or entry.get("series") or entry.get("folders") or entry.get("card_id"))
     when = _when(float(entry.get("at") or 0), now) + (" · ночная проверка" if entry.get("night") else "")
     row = {"id": entry["id"], "sign": entry.get("sign") or "ok", "kind": entry.get("what") or "", "hidden": hidden,
            "title": entry.get("title") or "", "when": when, "what": entry.get("said") or "",
-           "fails": [f"{f.get('label')} — {f.get('why')}" if f.get("why") else str(f.get("label") or "")
-                     for f in fails[:FAILS_SHOWN]] + ([f"…и ещё {len(fails) - FAILS_SHOWN}"]
-                                                       if len(fails) > FAILS_SHOWN else []),
+           "fails": [] if hidden else _failure_lines(entry),
            "note": str(entry.get("note") or ""),       # (v5.44.146) where the chapters were looked for
-           "retry": tool, "open": can_open,
-           "earlier": _earlier(earlier or [], hidden, now)}     # (v5.44.151) the title's downloads before this one
+           "retry": tool, "retry_files": retry_files, "open": can_open,
+           "earlier": _earlier(earlier or [], settings, sfw, hidden, now)}
     if hidden:
-        numbers = re.sub(r":\s*$", ".", str(entry.get("said") or ""))
-        numbers = re.sub(r"«[^»]*»", "", numbers).strip()
-        row.update(title=HIDDEN, kind=HIDDEN_KIND, fails=[], open=False, what=numbers, note="")
+        row.update(title=HIDDEN, kind=HIDDEN_KIND, open=False, what=_hidden_summary(entry), note="")
     return row
 
 
@@ -985,6 +1037,9 @@ def done_api(req: Request) -> Response:
     sfw = _sfw()
     now = time.time()
     groups = download_history.grouped(now)
+    status = req.arg("status")
+    if status in ("attention", "ok"):
+        groups = [group for group in groups if (group[0].get("sign", "ok") == "ok") == (status == "ok")]
     shown = groups if req.arg("all") == "1" else groups[:DONE_SHOWN]
     rows = []
     for group in shown:
@@ -1031,7 +1086,7 @@ def log_api(req: Request) -> Response:
 def video_cover(req: Request) -> Response:
     """The poster of the video going (``task`` — its number): the one its «Найти» found, else the series folder's;
     none of a video «SFW» hides."""
-    from core import page_jobs
+    from core import page_jobs, video_download_covers
     from webui.pages import video_get
     task = page_jobs.current(video_get.GET)
     if task is None or not task.running or req.arg("task") != str(task.id):
@@ -1044,63 +1099,129 @@ def video_cover(req: Request) -> Response:
             return Response.not_found("Обложки нет")
         if st.get("hentai"):
             return Response.not_found("Обложки нет")
-    kinds = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
-             ".gif": "image/gif", ".avif": "image/avif", ".bmp": "image/bmp"}
     find = page_jobs.current(video_get.FIND)
     result = find.result if find is not None and isinstance(find.result, dict) else {}
-    found = result.get("found") if find is not None and str(find.id) == str(task.about) else None
-    if found is not None:                    # (v5.44.123) the poster the owner chose in the menu of covers
-        from webui.pages.covers import series_picture
-        chosen = series_picture(str(getattr(getattr(found, "page", None), "url", "") or ""))
-        if chosen is not None:
-            return Response(200, bytes(chosen[0]), chosen[1], {"Cache-Control": "private, max-age=600"})
-    if found is not None and found.poster:
+    kept = result if find is not None and str(find.id) == str(task.about) else {}
+    found = kept.get("found")
+    with video_get._QUEUE_LOCK:
+        active = dict(video_get._CURRENT.get("shown") or {})
+    address = str(active.get("address") or kept.get("address")
+                  or getattr(getattr(found, "page", None), "url", "") or "")
+    item = {"url": address, "poster_key": kept.get("poster_key"), **(kept.get("art") or {})}
+    anime, poster = _scheduled_video_art(item, req.settings, cache_only=False)
+    if poster is None and not anime and found is not None and found.poster and not getattr(found, "yummy_cover", False):
+        from core import title_covers
         data, ext, _where = found.poster
-        return Response(200, bytes(data), kinds.get(str(ext).lower(), "image/jpeg"), {"Cache-Control": "private, max-age=600"})
-    if found is not None:
-        from core import video_library as V
-        for path in V.series_poster_names(Path(found.folder)):
-            try:
-                if path.is_file() and path.stat().st_size <= 20 * 1024 * 1024:
-                    return Response(200, path.read_bytes(), kinds.get(path.suffix.lower(), "image/jpeg"),
-                                    {"Cache-Control": "private, max-age=600"})
-            except OSError:
-                continue
-    return Response.not_found("Обложки нет")
+        poster = data, title_covers.content_type(ext)
+    if poster:
+        return Response(200, bytes(poster[0]), poster[1], {"Cache-Control": "no-store"})
+    missing = Response.not_found("Обложки нет")
+    missing.headers["Cache-Control"] = "no-store"
+    return missing
 
 
-def _scheduled_video_poster(item: dict, settings: dict) -> tuple | None:
-    from core import title_covers, video_download_covers, video_library
+def _scheduled_video_art(item: dict, settings: dict, *, cache_only: bool = True) -> tuple:
+    from core import video_download_covers as C, video_library as V, video_meta_import
     from webui.pages.covers import series_picture
 
     address = str(item.get("url") or "")
-    chosen = series_picture(address, cache_only=True) if address else None
+    chosen = series_picture(address, cache_only=cache_only) if address else None
     if chosen is not None:
-        return chosen
-    directory = video_library.video_root(settings)
+        return True, chosen
+    directory = V.video_root(settings)
     root = Path(directory).resolve() if directory else None
-    identity = video_download_covers.address_key(address)
+    identity = C.catalog_key(address) or C.address_key(address)
+    imported = None
+    saved_yummy = None
+    address = str(item.get("cover_source") or address)
+    meta = item.get("cover_meta") or {}
+    anime, _alias = C.anime_source(address, settings)
+    requested_alias = C.yummy_alias(address) or C.linked_alias(address)
     if identity and root is not None and root.is_dir():
-        for series in video_library.LIBRARY.items(root):
-            source = str(series.info.get("source_url") or "")
-            if not series.poster or video_download_covers.address_key(source) != identity:
+        for series in V.LIBRARY.items(root):
+            source = C.series_address(series)
+            original = str(series.info.get("source_url") or "")
+            same_alias = requested_alias and requested_alias == (C.yummy_alias(source) or C.linked_alias(source))
+            same_address = any((C.catalog_key(candidate) or C.address_key(candidate)) == identity
+                               for candidate in (source, original))
+            if not same_alias and not same_address:
+                continue
+            meta = C.series_meta(series)
+            site, _alias = C.anime_source(source, settings)
+            if site:
+                address, anime = source, site
+            folder = Path(series.path)
+            names = V.single_poster_names(folder) if series.single else V.series_poster_names(folder)
+            keys = V.memory_keys(series) if anime else ()
+            poster = C.local_poster(names, series.info, keys, anime=bool(anime))
+            if not poster:
                 continue
             try:
-                path = Path(series.poster).resolve()
-                if not path.is_relative_to(root):
-                    continue
-                with path.open("rb") as file:
-                    data = file.read(title_covers.MAX_PICTURE + 1)
+                path = Path(poster).resolve()
             except OSError:
                 continue
-            ext = title_covers.picture_ext(data)
-            if ext and len(data) <= title_covers.MAX_PICTURE:
-                return data, title_covers.content_type(ext)
-    return video_download_covers.picture(address, key=str(item.get("poster_key") or ""))
+            if not path.is_relative_to(root):
+                continue
+            local = C.local_picture(path)
+            if local is None:
+                continue
+            if anime and C.manual_poster(path, series.info, keys):
+                return True, local
+            if not anime and not video_meta_import._ours(path, series.info):
+                return False, local
+            if anime and saved_yummy is None:
+                saved_yummy = C.saved_yummy_poster(path, series.info, address)
+            imported = imported or local
+    if anime:
+        return C.anime_picture(address, settings, meta, local=saved_yummy)
+    return False, C.catalog_picture(address) or imported or C.picture(key=str(item.get("poster_key") or "")) or C.picture(address)
+
+
+COVER_WIDTH = 320                  # the board's picture is 143 × 62 (twice that for a fine screen)
+COVER_KEEP = 300                   # seconds an unversioned poster is kept (a versioned one: until its version changes)
+_COVERS: "dict" = {}               # (id, version) -> (bytes, type, at) — the posters made small, newest last
+_COVERS_LOCK = threading.Lock()
+_HIDDEN_JOBS: dict = {"at": 0.0, "tasks": frozenset()}
+
+
+def _small_cover(data: bytes, kind: str) -> tuple:
+    """A poster made :data:`COVER_WIDTH` wide (a full poster of megabytes was sent and decoded for a picture of 143
+    pixels, row after row); a picture that cannot be read is given as it is."""
+    from io import BytesIO
+    from PIL import Image
+    try:
+        with Image.open(BytesIO(data)) as picture:
+            if picture.width <= COVER_WIDTH or picture.width * picture.height > 80_000_000:
+                return data, kind
+            picture.draft("RGB", (COVER_WIDTH, COVER_WIDTH * 3))
+            picture.thumbnail((COVER_WIDTH, COVER_WIDTH * 3))
+            out = BytesIO()
+            picture.convert("RGB").save(out, "JPEG", quality=86)
+            return out.getvalue(), "image/jpeg"
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        _LOG.info("downloads: a poster not made small: %s", type(exc).__name__)
+        return data, kind
+
+
+def _hidden_tasks(settings: dict) -> frozenset:
+    """The downloads «SFW» hides, as the state has them — counted once in 2 s: (v5.44.210) every poster of the board
+    counted every download's state for itself (a queue of hundreds — hundreds of times on opening «Загрузки»)."""
+    now = time.monotonic()
+    with _COVERS_LOCK:
+        if now - _HIDDEN_JOBS["at"] < 2.0:
+            return _HIDDEN_JOBS["tasks"]
+    tasks = frozenset(row["task"] for row in summary(raw_states(settings), sfw=True)["jobs"] if row["hidden"])
+    with _COVERS_LOCK:
+        _HIDDEN_JOBS.update(at=now, tasks=tasks)
+    return tasks
 
 
 def steam_cover(req: Request) -> Response:
-    """The cached poster for one scheduled title, using the source page's own poster lookup."""
+    """The cached poster for one scheduled title, using the source page's own poster lookup.
+
+    (v5.44.210) Made small and kept (:func:`_small_cover`, ``_COVERS``): opening «Загрузки» asked every poster anew
+    (``no-store``), each one looked through the video library and gave the full picture — with a long queue the
+    program lagged on entering the page."""
     from dataclasses import replace
     from core import download_scheduler
     from webui.pages import manhwa_get, video_get
@@ -1114,21 +1235,35 @@ def steam_cover(req: Request) -> Response:
                  if row and row["id"] == wanted), None)
     if not item or (_sfw() and _scheduled_hidden(item, req.settings)):
         return missing
-    if _sfw() and item.get("jobId"):
-        rows = summary(raw_states(req.settings), sfw=True)["jobs"]
-        if any(row["task"] == item["jobId"] and row["hidden"] for row in rows):
-            return missing
+    if _sfw() and item.get("jobId") and item["jobId"] in _hidden_tasks(req.settings):
+        return missing
+    version = req.arg("v")
+    keep = {"Cache-Control": "private, max-age=86400" if version else f"private, max-age={COVER_KEEP}"}
+    with _COVERS_LOCK:
+        kept = _COVERS.get((wanted, version))
+    if kept is not None and (version or time.monotonic() - kept[2] < COVER_KEEP):
+        return Response(200, kept[0], kept[1], dict(keep))
+    picture = None
     if item["kind"] == "video":
-        poster = _scheduled_video_poster(item, req.settings)
+        anime, poster = _scheduled_video_art(item, req.settings)
         if poster:
-            return Response(200, bytes(poster[0]), poster[1], {"Cache-Control": "no-store"})
+            picture = (bytes(poster[0]), poster[1])
+        elif anime:
+            return missing
     handler = {"manhwa": manhwa_get.find_cover, "video": video_get.find_poster}.get(item["kind"])
-    if handler and item.get("find"):
+    if picture is None and handler and item.get("find"):
         response = handler(replace(req, query={"find": [str(item["find"])]}))
-        response.headers["Cache-Control"] = "no-store"
         if response.status == 200:
-            return response
-    return missing
+            picture = (bytes(response.body), response.content_type or "image/jpeg")
+    if picture is None:
+        return missing
+    small = _small_cover(*picture)
+    with _COVERS_LOCK:
+        _COVERS.pop((wanted, version), None)
+        _COVERS[(wanted, version)] = (small[0], small[1], time.monotonic())
+        while len(_COVERS) > 600:
+            _COVERS.pop(next(iter(_COVERS)))
+    return Response(200, small[0], small[1], dict(keep))
 
 
 # ── what the buttons do ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -1244,7 +1379,10 @@ def steam_move_api(req: Request) -> Response:
     if not isinstance(wanted, str) or lane not in ("active", "next", "later") or type(revision) is not int or \
             (before is not None and not isinstance(before, str)):
         return Response.json({"ok": False, "error": "Некорректное место в очереди"}, 400)
-    if not download_scheduler.move(wanted, lane, before, revision):
+    source = body.get("source")
+    if source not in (None, "active", "next", "later"):
+        return Response.json({"ok": False, "error": "Некорректная очередь"}, 400)
+    if not download_scheduler.move(wanted, lane, before, revision, source):
         error = download_scheduler.snapshot().get("error") or "Очередь изменилась. Попробуйте ещё раз."
         return Response.json({"ok": False, "error": error}, 409)
     return Response.json({"ok": True, "message": {"active": "Загрузка запланирована первой", "next": "Порядок очереди сохранён",
@@ -1302,6 +1440,8 @@ def retry_api(req: Request) -> Response:
     retry = entry.get("retry") if entry else None
     if not entry or (entry.get("kind") != "video" and not isinstance(retry, dict)):
         return Response.json({"ok": False, "error": "Повторять нечего — этой строки уже нет"}, 409)
+    if "file" in body and entry.get("kind") != "video":
+        return Response.json({"ok": False, "error": "Эта запись не содержит выбранной серии"}, 409)
     try:
         if entry.get("kind") == "video":
             from webui.pages import video_get
@@ -1310,6 +1450,12 @@ def retry_api(req: Request) -> Response:
             if _sfw() and _entry_hidden(entry, req.settings):
                 raise _Refused("Загрузка скрыта в режиме SFW")
             count = _video_retry_count(retry)
+            if "file" in body:
+                index = body["file"]
+                if type(index) is not int or not 0 <= index < count:
+                    raise _Refused("Выбранного файла больше нет в истории")
+                retry = {**retry, "files": [retry["files"][index]]}
+                count = 1
             if count:
                 result = video_get.retry_download(req.settings, retry)
             elif isinstance(retry, dict) and retry.get("choose") is True:
@@ -1448,6 +1594,9 @@ def open_line(req: Request) -> Response:
 def _open_link(settings: dict, entry: dict) -> str:
     kind = entry.get("kind")
     if kind == "video":
+        card_id = entry.get("card_id")
+        if type(card_id) is int and card_id > 0:
+            return f"/post/{card_id}"
         return f"/videos/s/{entry['series']}" if re.fullmatch(r"[0-9a-f]{12}", str(entry.get("series") or "")) else "/videos"
     if kind == "manhwa" and entry.get("folder"):
         from core import manhwa_queue as Q

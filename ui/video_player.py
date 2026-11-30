@@ -774,6 +774,8 @@ class VideoPlayer(QWidget):
         elif key in (Qt.Key.Key_Right, Qt.Key.Key_D):
             self.keep_progress()
             self.navigate.emit(1)
+        elif key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            self.volume.setValue(self.volume.value() + (5 if key == Qt.Key.Key_Up else -5))
         elif key in (Qt.Key.Key_E, Qt.Key.Key_M):
             self.toggle_mute()
         elif key == Qt.Key.Key_J and self.backend is not None:

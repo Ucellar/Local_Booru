@@ -230,6 +230,19 @@ video.post-media { max-height: calc(100vh - 57px); }
   letter-spacing: 0.4px;
 }
 .post-nav .nav-back:hover { border-color: var(--accent); color: var(--accent-text, var(--accent)); text-decoration: none; }
+/* (v5.44.227) «Случайная»: a chip beside «К результатам» (the tabs are hidden on a picture's page here) */
+.post-nav .nav-random {
+  position: absolute;
+  z-index: 5;
+  top: 14px;
+  left: 190px;
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  background: var(--cn-chip);
+  color: var(--text);
+  letter-spacing: 0.4px;
+}
+.post-nav .nav-random:hover { border-color: var(--accent); color: var(--accent-text, var(--accent)); text-decoration: none; }
 
 @media (max-width: 760px) {
   :root[data-thumb] { --thumb: 120px; }

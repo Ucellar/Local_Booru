@@ -1,6 +1,8 @@
 """e621 / e926 JSON API (tags already grouped by category)."""
 from __future__ import annotations
 
+from urllib.parse import urlencode
+
 from core import site_agent
 from core.parser.models import Post
 from core.parser.sites.base import Site
@@ -130,6 +132,11 @@ class E621Site(Site):
 
     tag_page_max = 320
     can_search_tags = True
+
+    login_path = "/session/new"
+
+    def browser_page_path(self, query: str) -> str:
+        return "/posts?" + urlencode({"tags": query})
 
     def search_tags(self, query: str, page: int = 0, limit: int = 40) -> list:
         data = self.get_json(f"{self.root}/posts.json",

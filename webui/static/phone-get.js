@@ -189,7 +189,7 @@
   // the field kept in the page's address: «назад» and a reload find it (searched again only with go=1)
   function keepField(text, again) {
     try {
-      history.replaceState(history.state, "", "/m/get?" + (again ? "go=1&" : "") + "url=" + encodeURIComponent(text));
+      history.replaceState(history.state, "", "/m/get" + (text ? "?" + (again ? "go=1&" : "") + "url=" + encodeURIComponent(text) : ""));
     } catch (e) { /* the address stays */ }
   }
 
@@ -200,7 +200,6 @@
   function ask(text) {
     text = String(text || "").trim();
     if (!text) { tell("Вставьте ссылку или напишите название", true); field.focus(); return; }
-    keepField(text);
     foundBox.hidden = true;
     foundBox.textContent = "";
     shown = null;
@@ -212,6 +211,7 @@
     busy(true);
     tell("Смотрю, что это…");
     whatOf(text).then(function (w) {
+      keepField(w.transient ? "" : text);
       showMark(w.label);
       if (w.kind === "manga") {
         busy(false);
@@ -233,10 +233,10 @@
         showPost(w, text);
         return null;
       }
-      tell("Читаю страницу…");
+      tell("Ищу видео…");
       return send(KINDS[w.kind].find, {url: w.url}).then(function (reply) {
         finding = {kind: w.kind, id: reply.id, text: text};
-        store("m-get-last", JSON.stringify(finding));
+        store("m-get-last", w.transient ? "" : JSON.stringify(finding));
         waitFound();
       });
     }).catch(function (err) {
@@ -285,10 +285,7 @@
         return;
       }
       var why = st.failed || st.error || (st.status === "stopped" ? "Поиск остановлен" : "Не нашлось — проверьте ссылку");
-      // (v5.44.116) the sites — the server's lists (manhwa_get.SITES; the ones of hentai only outside «SFW»)
-      var sites = box.dataset.sites || "", adultSites = box.dataset.adultSites || "";
-      tell(why, true, mine.kind === "video" && sites ? el("p", "m-muted", "Мангу и манхву программа берёт с " + sites
-        + (adultSites ? ", а хентай — с " + adultSites : "") + "; с других сайтов — только видео.") : null);
+      tell(why, true);
     }).catch(function () {
       if (finding === mine) { setTimeout(waitFound, 1500); }
     });
@@ -369,8 +366,11 @@
     var view = hero(f.poster ? "/api/videos/find-poster?find=" + encodeURIComponent(findId) : "", f.title,
       (facts.alt || []).join(" / "), [facts.year, facts.type, facts.episodes ? "серий: " + facts.episodes : ""]);
     var folder = String(f.folder || "").split(/[\\/]/).filter(Boolean).pop() || String(f.folder || "");
-    view.about.append(el("p", "m-get-where", "Папка «" + folder + "» — "
+    view.about.append(el("p", "m-get-where", f.single ? "Видео → Длинные видео" : "Папка «" + folder + "» — "
       + (f.new_folder ? "новая" : "уже есть, новые серии лягут в неё")));
+    var open = el("a", "m-button m-quiet", "Открыть видео");
+    open.hidden = true;
+    if (f.single) { view.about.append(open); }
     (f.sources || []).forEach(function (x) {
       view.about.append(el("p", "m-get-note" + (x.exact ? "" : " m-get-warn"),
         (x.dub || "Серии — с " + x.site) + ": " + x.what + " — " + x.how));
@@ -391,21 +391,27 @@
       foundBox.append(more);
     }
     var pick = f.choose === "dubs" ? dubsPicker(f, count) : filesPicker(f, count);
-    foundBox.append(pick.node);
+    foundBox.append(pick.node, window.LocalBooru.videoFollow(f, findId, pick.quality, pick.merge));
     var bar = goBar();
     foundBox.append(bar.node);
 
     function count() {
       var files = pick.chosen();
       var video = jobs.video;
+      if (f.single) {
+        var cardId = video && String(video.find) === String(findId) && video.card_id;
+        open.hidden = !cardId;
+        if (cardId) { open.href = "/m/post/" + cardId; }
+      }
       var other = !!(video && RUNNING.indexOf(video.status) >= 0 && String(video.find) !== String(findId));
-      var said = f.choose === "dubs" || files.some(function (i) { return f.files[i].kind !== "video"; })
+      var said = f.single ? "видео" : f.choose === "dubs" || files.some(function (i) { return f.files[i].kind !== "video"; })
         ? plural(files.length, ["файл", "файла", "файлов"]) : plural(files.length, ["серию", "серии", "серий"]);
       bar.go.disabled = !files.length;
       bar.go.textContent = files.length ? (other ? "В очередь: " : "Скачать ") + said : pick.empty();
       var bytes = 0, streams = false;
       files.forEach(function (i) { bytes += Number(f.files[i].size) || 0; streams = streams || !!f.files[i].stream; });
-      bar.sum.textContent = (bytes ? (streams ? "≈ " : "") + megabytes(bytes) + ", " : "") + "в папку «" + folder + "»"
+      bar.sum.textContent = (bytes ? (streams ? "≈ " : "") + megabytes(bytes) + ", " : "")
+        + (f.single ? "в «Видео → Длинные видео»" : "в папку «" + folder + "»")
         + (other ? " — после текущего скачивания" : "");
     }
     count();
@@ -436,7 +442,7 @@
     });
     order.sort(function (a, b) { return (a === "\u0000") - (b === "\u0000"); });
     var head = el("div", "m-count m-get-head");
-    head.append(el("h3", "m-count-title", "Серии"), quick([["new", "новые"], ["all", "все"], ["none", "ничего"]],
+    head.append(el("h3", "m-count-title", f.single ? "Видео" : "Серии"), quick([["new", "новые"], ["all", "все"], ["none", "ничего"]],
       function (how) {
         boxes().forEach(function (tick) {
           if (tick.disabled) { return; }
@@ -470,7 +476,7 @@
       label.append(tick, el("span", "m-get-ep-n", x.kind === "audio" ? "♪" : x.label || "•"),
         el("span", "m-get-ep-mark", mark));
       label.title = [x.title, x.note, x.blocked ? "Не скачать: " + x.blocked : ""].filter(Boolean).join("\n");
-      tick.setAttribute("aria-label", (x.kind === "audio" ? "Звук " + (x.title || x.name) : "Серия " + (x.label || ""))
+      tick.setAttribute("aria-label", (f.single ? f.title : x.kind === "audio" ? "Звук " + (x.title || x.name) : "Серия " + (x.label || ""))
         + (mark ? ", " + mark : ""));
       paintTile(tick);
       return label;
@@ -481,7 +487,8 @@
     return {
       node: node,
       chosen: function () { return boxes().filter(function (t) { return t.checked; }).map(function (t) { return Number(t.value); }); },
-      empty: function () { return boxes().some(function (t) { return !t.disabled; }) ? "Отметьте серии" : "Всё уже скачано"; },
+      empty: function () { return boxes().some(function (t) { return !t.disabled; })
+        ? (f.single ? "Отметьте видео" : "Отметьте серии") : "Всё уже скачано"; },
       quality: function () { return ""; },
       merge: function () { return false; }
     };

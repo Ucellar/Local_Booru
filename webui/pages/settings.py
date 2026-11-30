@@ -55,9 +55,32 @@ WINDOW = Section("window", "Окно программы",
                  fields=(
     Field("ui_shell", "choice", "Открывать", default="web",
           choices=(("web", "в окне программы"), ("browser", "в браузере")), hint="со следующего запуска программы"),
+    Field("window_restore_place", "bool", "Открывать там, где закрыли",
+          "программа запускается на странице, на которой её закрыли; вкладки отдельного окна — тоже",
+          default=True,
+          more="Тот же поиск и страница галереи, та же картинка, глава или сериал. Видео на такой странице само не "
+               "начинается. Выключено — программа открывается с начала галереи."),
+    Field("close_to_tray", "bool", "Закрытие окна сворачивает программу к часам",
+          "крестик прячет окно, а программа работает дальше — загрузки, телефон, ночные проверки",
+          default=False,
+          more="Значок программы возле часов есть всегда, пока она работает: щелчок по нему открывает окно, в его "
+               "меню — «Свернуть к часам» и «Выход». С этой настройкой крестик окна делает то же, что «Свернуть к "
+               "часам»; выйти совсем — «Выход» в меню значка."),
+    Field("release_check", "bool", "Сообщать о новой версии",
+          "скачанная сборка раз в сутки спрашивает, не вышла ли версия новее, и говорит об этом на страницах",
+          default=True,
+          more="Запрос один — к странице выпусков программы на GitHub; в нём только название и версия программы. "
+               "Программа, запущенная из папки с исходным кодом, не спрашивает никогда."),
     Field("webview_gpu", "choice", "Рисовать страницы", default="auto",
           choices=(("auto", "видеокартой — быстрее"), ("off", "без видеокарты")),
           hint="«без видеокарты» — если картинки показываются полосами или кусками старой; со следующего запуска"),
+    Field("video_under", "bool", "Видео во весь экран рисует само окно программы",
+          "картинка идёт мимо встроенного браузера: без «шахматки» и торможения; кнопки — поверх неё",
+          default=True,
+          more="Встроенный браузер окна временами отдаёт на экран недорисованный кадр: полосы старой картинки и "
+               "мелкие квадратики. На видео во весь экран это заметнее всего, поэтому там картинку показывает само "
+               "окно. Выключите, если во весь экран видео не видно или видно неправильно: тогда его, как раньше, "
+               "рисует встроенный браузер."),
 ))
 
 LIBRARY = Section("library", "Новые файлы и корзина", fields=(
@@ -128,13 +151,13 @@ VIDEOS = Section("videos", "Видео",
                       "видны все). Сериалы на ней — из папки видео: одна папка — один сериал, файлы в ней — серии.",
                  fields=(
     Field("video_tab_seconds", "choice", "Видео длиннее", default=60,
-          choices=((0, "не переносить — все видео в галерее"), (30, "30 секунд"), (60, "1 минуты"),
+          choices=((0, "выключить отбор по длительности"), (30, "30 секунд"), (60, "1 минуты"),
                    (120, "2 минут"), (300, "5 минут"), (600, "10 минут")),
-          hint="такие видео — на вкладке «Видео»; длину программа узнаёт сама, в фоне"),
+          hint="Отдельные ролики и фильмы из «Скачать → По ссылке» попадают в «Длинные видео» при любой длине."),
     Field("video_source_dubs", "bool", "Все озвучки тайтлов с YummyAnime",
-          "«Скачать с сайта»: озвучки и субтитры из плееров Kodik (до 720p) и CVH (до 1080p)", default=True,
-          more="Каждая озвучка — своей вкладкой сериала; ссылки на видео программа берёт перед скачиванием каждой "
-               "серии. Выключено — серии берутся с AniLiberty (строка ниже)."),
+          "выбор озвучек и субтитров из плееров тайтла при скачивании", default=True,
+          more="У каждой озвучки своя вкладка сериала. Если плеер не отдаёт серию, программа пробует другой "
+               "доступный плеер с той же озвучкой."),
     Field("video_dub_merge", "bool", "Собирать озвучки серии в один файл",
           "картинка одна, озвучки — дорожками звука одного MKV: переключаются в плеере", default=True,
           more="После «Скачать» озвучки каждой серии становятся дорожками одного файла; сдвиги и вставки студий "
@@ -158,6 +181,30 @@ THUMBS = Section("thumbs", "Превью", fields=(
 ))
 
 DOWNLOAD = Section("download", "Скачивание", fields=(
+    Field("booru_route_mode", "choice", "Соединение парсера и загрузок", default="off",
+          choices=(("off", "Обычное"), ("fallback", "При сбое связи"), ("always", "Через свой сервер")),
+          hint="При сбое связи повторяется только чтение, если соединиться с сайтом не удалось.",
+          more="Сервер — ссылка VLESS своего сервера или HTTP-порт работающего клиента. Если их нет, а дана подписка "
+               "VLESS, программа берёт серверы подписки: сначала тот, что уже открывал этот сайт; сервер, который не "
+               "ответил, — следующий."),
+    Field("booru_vless_profile", "text", "Ссылка VLESS своего сервера", secret=True, placeholder="vless://…",
+          hint="Windows с установленным v2RayTun. Поддерживаются TCP и WebSocket, TLS и REALITY."),
+    Field("booru_vless_profile_2", "text", "Запасной VLESS-профиль 2", secret=True, placeholder="vless://…"),
+    Field("booru_vless_profile_3", "text", "Запасной VLESS-профиль 3", secret=True, placeholder="vless://…"),
+    Field("booru_route_first", "choice", "Первым использовать профиль", default=1,
+          choices=((1, "1"), (2, "2"), (3, "3")),
+          hint="Следующий по порядку используется, если TCP-соединение с самим сервером установить не удалось."),
+    Field("booru_proxy_port", "int", "HTTP-порт работающего локального клиента", default=0, lo=0, hi=65535,
+          hint="0 — использовать ссылку VLESS. Для HTTP или mixed-порта клиента укажите его номер."),
+    # (v5.44.218) the owner: «vless должна брать и пробовать страны и разные туннели сама» — core/vless_pool.py
+    Field("vless_subscription", "text", "Подписка VLESS", secret=True, placeholder="https://…",
+          hint="видео «недоступно в вашем регионе» и соединение выше, если своей ссылки нет",
+          more="Ссылка подписки вашего VPN. Если плеер ответил, что видео недоступно в вашем регионе, программа сама "
+               "пробует его серверы — сначала с выходом в России, потом другие страны — и запоминает, какой подошёл; "
+               "для этого «Соединение парсера и загрузок» включать не нужно. Если же оно включено, а своей ссылки VLESS "
+               "и порта клиента нет, через серверы подписки идёт и оно. Через них ходит только сама программа, "
+               "остальной компьютер их не замечает. Чтобы стереть ссылку, введите дефис."),
+
     Field("session_media_downloads_default", "bool", "Скачивать новые файлы",
           "подписки, «Галерея (booru)», расширение; выключено — только то, что уже есть", default=True),
     Field("session_media_downloads_prompt", "bool", "Спрашивать об этом при каждом запуске",
@@ -203,6 +250,37 @@ DATABASE = Section("db", "База",
           "рядом с базой, а не в ней; после смены пересоберите оба в «Проверка и починка → Обслуживание»", default=False),
 ))
 
+# (v5.44.221) the program's MCP server for AI apps (core/mcp_server.py, core/mcp_tools.py)
+MCP = Section("mcp", "ИИ (MCP)",
+              lead="ИИ-помощник — Claude, LM Studio, Ollama с Open WebUI и любой другой, кто понимает MCP, — читает "
+                   "содержимое программы текстом и отвечает на вопросы о нём. Подключается только с этого компьютера "
+                   "и только по ключу.",
+              fields=(
+    Field("mcp_enabled", "bool", "Пускать ИИ к программе", "разъём MCP; текст для подключения — кнопкой ниже",
+          default=False),
+    Field("mcp_port", "int", "Порт", default=47735, lo=1024, hi=65535,
+          hint="для подключения по HTTP; занят другой программой — укажите другой"),
+    Field("mcp_mode", "choice", "Что показывать ИИ", default="program",
+          choices=(("program", "как в программе сейчас"), ("sfw", "SFW — без хентая"), ("all", "всё"),
+                   ("nsfw", "NSFW — только взрослое")),
+          hint="в SFW галерея и вопросы к базе закрыты, как и страницы галереи",
+          more="«Как в программе сейчас» — по переключателю SFW / Всё / NSFW в шапке: что скрыто от страниц, скрыто "
+               "и от ИИ. Облачный ИИ (Claude) получает прочитанное на свои серверы; локальная модель — нет."),
+    Field("mcp_gallery", "bool", "Галерея", "карточки, теги по сайтам, поиск", default=True),
+    Field("mcp_video", "bool", "Видео", "сериалы, серии, что посмотрено, опенинги", default=True),
+    Field("mcp_manga", "bool", "Манга", default=True),
+    Field("mcp_manhwa", "bool", "Манхва", default=True),
+    Field("mcp_downloads", "bool", "Загрузки", "что скачано за 7 дней и что нет", default=True),
+    Field("mcp_journal", "bool", "Журнал программы", "последние строки app.log, без ключей", default=True),
+    Field("mcp_sql", "bool", "Свои вопросы к базе", "ИИ сам пишет запрос SQL: только чтение, таблицы ключей закрыты",
+          default=False),
+    Field("mcp_pictures", "bool", "Картинки по просьбе ИИ", "карточка, страница манги, кадр серии — уменьшенной",
+          default=True),
+    Field("mcp_actions", "bool", "Разрешить действия", "оценка, избранное, в корзину и обратно — пока программа открыта",
+          default=False),
+))
+
+
 def _visual_section() -> Section:
     from webui.pages import visual
     return Section("visual", "Брак: фото или рисунок",
@@ -246,7 +324,7 @@ MANGA_AUTO = Section("manga_auto", "Что программа делает са�
 ))
 
 SECTIONS = (WINDOW, GALLERY, VIDEOS, LIBRARY, TAGS, BACKUP, THUMBS, DOWNLOAD, COMPANION, MANGA_AUTO, VISUAL, DATABASE,
-            DEVELOPER)
+            DEVELOPER, MCP)
 BY_ID = {s.id: s for s in SECTIONS}
 
 
@@ -342,6 +420,31 @@ def _check(section: Section, changes: dict, settings: dict) -> None:
     """Checks a value cannot make by itself: the copies never go into the source archive (it only
     reads there — ``light_backup.backup_folder_problem``, the same rule as the window's dialog and
     the copy itself), and a folder is a full path."""
+    if section.id == "download":
+        from core import vless_pool
+        if changes.get(vless_pool.SETTING) == "-":
+            changes[vless_pool.SETTING] = ""
+        elif changes.get(vless_pool.SETTING):
+            try:
+                changes[vless_pool.SETTING] = vless_pool.seal(changes[vless_pool.SETTING])
+            except ValueError as exc:
+                raise FieldError(next(f for f in section.fields if f.key == vless_pool.SETTING), str(exc)) from None
+        from core.booru_route import PROFILE_KEYS, seal
+        for item in (f for f in section.fields if f.key in PROFILE_KEYS):
+            if changes.get(item.key) == "-":
+                changes[item.key] = ""
+            elif changes.get(item.key):
+                try:
+                    changes[item.key] = seal(changes[item.key])
+                except (ValueError, OSError) as exc:
+                    raise FieldError(item, str(exc)) from None
+        # (v5.44.219) the mode named, not the last profile (the owner saw «Запасной VLESS-профиль 3» with profile 1
+        # chosen); the subscription is a way too (``booru_route._through_subscription``)
+        mode = changes.get("booru_route_mode", settings.get("booru_route_mode", "off"))
+        if mode not in (None, "", "off") and not changes.get("booru_proxy_port", settings.get("booru_proxy_port")) \
+                and not any(changes.get(key, settings.get(key)) for key in (*PROFILE_KEYS, vless_pool.SETTING)):
+            raise FieldError(next(f for f in section.fields if f.key == "booru_route_mode"),
+                             "нужна ссылка VLESS своего сервера, HTTP-порт клиента или подписка VLESS")
     folder = str(changes.get("light_backup_dir") or "")
     if section.id == "backup" and folder:
         from core.light_backup import backup_folder_problem
@@ -484,7 +587,59 @@ def comic_state(req: Request) -> Response:
 
 
 def _download_extra(settings: dict) -> str:
-    """(v5.44.13) What became of the reduced copies (``core/reduced_copies``): how many got their original."""
+    """(v5.44.13) What became of the reduced copies (``core/reduced_copies``): how many got their original.
+    (v5.44.218) The VLESS subscription: Xray of this computer, «Проверить подписку», «Скачать Xray»."""
+    return _ytdlp_extra() + _vless_extra(settings) + _reduced_extra(settings)
+
+
+def _ytdlp_extra() -> str:
+    """(v5.44.235) yt-dlp — the way of last resort of «Скачать по ссылке»: whether it is installed, «Установить»."""
+    try:
+        from core import video_embeds, video_extractor_cli  # noqa: F401 - the public copy has no players' code
+    except ImportError:
+        return ""
+    there = video_extractor_cli.available()
+    if there:
+        note = ("yt-dlp установлен: страницу, на которой программа сама не нашла видео, «Скачать по ссылке» "
+                "спрашивает у него — для всех сайтов, которые он знает. Сайты меняются, и yt-dlp стоит изредка "
+                "обновлять.")
+    else:
+        note = ("yt-dlp не установлен. С ним «Скачать по ссылке» берёт видео и с сайтов, которые программа сама не "
+                "читает: когда свой разбор страницы ничего не нашёл, она спрашивает yt-dlp. Ставится в папку "
+                "программы (pip, около 20 МБ); вход, платное и защищённое видео он не открывает.")
+    return (f'<p class="hint">{esc(note)}</p><div class="tool-actions">'
+            f'<button type="button" data-action="settings-act" data-act="ytdlp_get" data-out="#ytdlp-out">'
+            f'{"Обновить yt-dlp" if there else "Установить yt-dlp"}</button>'
+            '<span class="action-status" role="status"></span></div>'
+            '<pre class="setting-out diag-pre" id="ytdlp-out" hidden></pre>')
+
+
+def _vless_extra(settings: dict) -> str:
+    from core import vless_pool
+    if not vless_pool.link_of(settings):
+        return ""
+    exe = vless_pool.xray()
+    get = ('<button type="button" data-action="settings-act" data-act="xray_get" data-out="#vless-out">'
+           'Скачать Xray</button>')
+    if exe is not None and vless_pool.xray_home() in exe.parents:
+        note = "Xray для подписки: есть (скачан программой)."
+        get = ""
+    elif exe is not None:
+        # (v5.44.220) v2RayTun's Xray did not start on the owner's computer: the program's own one is offered too
+        note = ("Xray для подписки: берётся из v2RayTun. Если серверы подписки не запускаются, нажмите «Скачать Xray» — "
+                "программа возьмёт официальную сборку с GitHub и будет запускать её.")
+    else:
+        note = ("Для подписки нужен Xray — ядро VLESS. На этом компьютере его нет: нажмите «Скачать Xray» — программа "
+                "возьмёт официальную сборку с GitHub (XTLS/Xray-core, около 17 МБ) и сверит её контрольную сумму.")
+    if vless_pool.problem():
+        note += f" Последний запуск Xray не удался: {vless_pool.problem()}"
+    return (f'<p class="hint">{esc(note)}</p><div class="tool-actions">{get}'
+            '<button type="button" data-action="settings-act" data-act="vless_check" data-out="#vless-out">'
+            'Проверить подписку</button><span class="action-status" role="status"></span></div>'
+            '<pre class="setting-out diag-pre" id="vless-out" hidden></pre>')
+
+
+def _reduced_extra(settings: dict) -> str:
     from core import reduced_copies
     st = reduced_copies.status(settings)
     if not any(st.values()):
@@ -514,8 +669,32 @@ def _manga_auto_extra(settings: dict) -> str:
             + _comic_extra(settings))
 
 
+def _mcp_extra(settings: dict) -> str:
+    """(v5.44.221) Whether the MCP server runs; «Текст для подключения» (with the key — shown only when asked for,
+    never in the page by itself), «Новый ключ»."""
+    from core import mcp_server
+    on = bool(settings.get("mcp_enabled"))
+    port = mcp_server.port_of(settings)
+    now = mcp_server.running()
+    if not on:
+        state = "Выключено: ИИ к программе не подключится."
+    elif now.get("port") == port:
+        state = f"Работает: http://127.0.0.1:{port}/mcp (только этот компьютер, по ключу)."
+    else:
+        state = f"Не запущено: порт {port} занят другой программой — укажите другой и сохраните."
+    return (f'<p class="hint">{esc(state)}</p>'
+            '<div class="tool-actions">'
+            '<button type="button" data-action="settings-act" data-act="mcp_connect" data-out="#mcp-out">'
+            'Текст для подключения</button>'
+            '<button type="button" data-action="settings-act" data-act="mcp_token_new" data-out="#mcp-out" '
+            'data-ask="Подключённые по HTTP перестанут читать программу, пока не вставите новый ключ — нажмите ещё '
+            'раз">Новый ключ</button>'
+            '<span class="action-status" role="status"></span></div>'
+            '<pre class="diag-pre" id="mcp-out" hidden></pre>')
+
+
 EXTRAS = {"backup": _backup_extra, "thumbs": _thumbs_extra, "companion": _companion_extra, "visual": _visual_extra,
-          "gallery": _gallery_extra, "download": _download_extra, "manga_auto": _manga_auto_extra}
+          "gallery": _gallery_extra, "download": _download_extra, "manga_auto": _manga_auto_extra, "mcp": _mcp_extra}
 
 
 def _move_html() -> str:
@@ -641,12 +820,16 @@ def _folders_html(settings: dict) -> str:
     manhwa_note = "" if str(settings.get("manhwa_root") or "").strip() else ' <small class="muted">по умолчанию — в архиве</small>'
     video_note = "" if str(settings.get("video_root") or "").strip() else ' <small class="muted">по умолчанию — в архиве</small>'
     archive, how = _archive_html(settings)
+    from webui import content_mode
+    # (v5.44.232) the parser's folder is the gallery's: not named in «SFW»
+    parser_row = (f'<span class="tool-label">Исходная папка парсера</span><span class="tool-value"><span class="tool-path">'
+                  f'{esc(root or "не выбрана")}</span>\n      <a href="/parser">изменить на странице «Парсер»</a></span>'
+                  if content_mode.page_shown("parser") else "")
     return f"""<section class="settings-block" id="set-folders"><h2>Папки</h2>
   <div class="tool-grid">
     {archive}
     <span class="tool-label">Рабочая библиотека</span><span class="tool-value"><span class="tool-path">{esc(configured_output_root(settings))}</span></span>
-    <span class="tool-label">Исходная папка парсера</span><span class="tool-value"><span class="tool-path">{esc(root or "не выбрана")}</span>
-      <a href="/parser">изменить на странице «Парсер»</a></span>
+    {parser_row}
     <span class="tool-label">Папка манги</span><span class="tool-value"><span class="tool-path">{esc(manga or "не выбрана")}</span>
       <span class="tool-actions"><button type="button" data-action="settings-choose" data-key="manga_root">Выбрать…</button>
       <span class="action-status" role="status"></span></span></span>
@@ -681,8 +864,10 @@ def _profile_html() -> str:
   <p class="hint">Все настройки одним файлом — чтобы перенести их на другой компьютер. База и картинки в него не входят.</p>
   <div class="tool-actions">
     <a class="button" href="/api/settings/profile.zip" download>Скачать профиль</a>
-    <a class="button" href="/api/settings/profile.zip?secrets=1" download>Скачать с ключами и логинами</a>
   </div>
+  <details><summary>Другие варианты экспорта</summary>
+    <a class="button" href="/api/settings/profile.zip?secrets=1" download>Скачать с ключами и логинами</a>
+  </details>
   <form class="settings-form" data-form="profile-import">
     <div class="field-row"><label for="profile-file">Загрузить профиль</label>
       <input type="file" id="profile-file" name="profile" accept=".zip,.json,application/zip,application/json"></div>
@@ -706,11 +891,13 @@ PANES = (
     ("download", "Скачивание", "download", ("download", "companion"), ""),
     ("sites", "Парсер и сайты", "sites", ("sites",), ""),
     ("phone", "Телефон", "phone", ("phone",), ""),
+    ("ai", "ИИ (MCP)", "spark", ("mcp",), ""),
     None,
     ("storage", "Хранение и копии", "disk", ("folders", "backup"), ""),
     ("diag", "Проверка и починка", "wrench", (), "/diag"),
     ("advanced", "Для опытных", "sliders", ("db", "logs", "dev"), ""),
     ("profile", "Профиль", "user", ("profile",), ""),
+    ("stats", "Статистика", "chart", (), "/stats"),         # (v5.44.231) what was watched and read, by days
 )
 OLD_TABS = {"main": "look", "library": "storage", "download": "download", "manga": "manga", "phone": "phone",
             "visual": "gallery", "db": "advanced", "profile": "profile"}
@@ -739,7 +926,9 @@ ICONS = {
     "download": '<path d="M10 3.5v8.5M6.5 9l3.5 3.5L13.5 9M4 15.5h12"/>',
     "sites": '<path d="M3 5.5h14M3 10h7M3 14.5h5"/><circle cx="14" cy="13" r="2.6"/><path d="m16 15 1.8 1.8"/>',
     "phone": '<rect x="6" y="2.5" width="8" height="15" rx="1.5"/><path d="M9 14.5h2"/>',
+    "spark": '<path d="M10 2.5l1.6 4.6 4.9 1.4-4.9 1.4L10 14.5l-1.6-4.6-4.9-1.4 4.9-1.4z"/><path d="M15.5 13.5l.6 1.6 1.6.6-1.6.6-.6 1.6-.6-1.6-1.6-.6 1.6-.6z"/>',
     "disk": '<ellipse cx="10" cy="5.5" rx="6" ry="2.3"/><path d="M4 5.5v9c0 1.3 2.7 2.3 6 2.3s6-1 6-2.3v-9M4 10c0 1.3 2.7 2.3 6 2.3s6-1 6-2.3"/>',
+    "chart": '<path d="M3.5 16.5h13M6 16.5V10M10 16.5V4.5M14 16.5v-9"/>',
     "wrench": '<path d="M12.8 3.2a4 4 0 0 0-4.3 5.5L3.3 14a1.7 1.7 0 0 0 2.4 2.4l5.2-5.2a4 4 0 0 0 5.6-4.3l-2.4 2.4-2.1-.5-.5-2.1z"/>',
     "sliders": '<path d="M3 6h7M14 6h3M3 10h3M10 10h7M3 14h9M16 14h1"/><circle cx="12" cy="6" r="1.8"/><circle cx="8" cy="10" r="1.8"/><circle cx="14" cy="14" r="1.8"/>',
     "user": '<circle cx="10" cy="7" r="3"/><path d="M4 16.5c.8-3 3-4.5 6-4.5s5.2 1.5 6 4.5"/>',
@@ -750,12 +939,18 @@ def icon(name: str) -> str:
     return f'<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false" {_STROKE}>{ICONS[name]}</svg>'
 
 
+# (v5.44.232) the sections of the gallery's world: the parser's sites and the gallery's own settings (new files and
+# the trash, previews, «фото или рисунок») — each with the page of the menu whose being hidden hides it
+GALLERY_PANES = {"sites": "sites", "gallery": "posts"}
+
+
 def _shown_panes() -> list:
-    """The sections this mode shows: in «SFW» the parser's sites are not («Сайты» is a page of the gallery's world)."""
+    """The sections this mode shows: in «SFW» the gallery's are not — «Парсер и сайты» and, (v5.44.232), «Галерея»
+    (the settings page showed it there: the note of 5.44.161 «Настройки в SFW показывают раздел „Галерея“»)."""
     from webui import content_mode
     mode = content_mode.mode()
     return [pane for pane in PANES
-            if pane is None or pane[0] != "sites" or content_mode.page_shown("sites", mode)]
+            if pane is None or pane[0] not in GALLERY_PANES or content_mode.page_shown(GALLERY_PANES[pane[0]], mode)]
 
 
 def frame(active: str, content: str, *, here: bool = False, find: str = "") -> str:
@@ -866,6 +1061,10 @@ def settings_page(req: Request, open_pane: str = "") -> Response:
                      f'aria-labelledby="pane-{pane_id}-h"{"" if pane_id == first else " hidden"}>'
                      f'<h2 id="pane-{pane_id}-h">{esc(name)}</h2>{inner}</section>')
     blocks.pop("sites", None)
+    for pane in PANES:                               # (v5.44.232) the blocks of a section this mode hides go with it
+        if pane is not None and pane not in shown:
+            for part in pane[3]:
+                blocks.pop(part, None)
     if blocks:                                       # a block no section names: shown, never lost
         panes.append('<section class="sx-pane" data-pane="other" data-title="Остальное"><h2>Остальное</h2>'
                      + "".join(blocks.values()) + "</section>")
@@ -911,6 +1110,10 @@ def settings_save(req: Request) -> Response:
         return Response.json({"ok": False, "error": "Нет такого раздела"}, 400)
     values = body.get("values") if isinstance(body.get("values"), dict) else {}
     try:
+        if section is DOWNLOAD:
+            values = {"booru_route_first": req.settings.get("booru_route_first", 1),
+                      "booru_route_mode": req.settings.get("booru_route_mode", "off"),
+                      "booru_proxy_port": req.settings.get("booru_proxy_port", 0), **values}
         changes = clean(section, values, req.settings)
         _check(section, changes, req.settings)
         changes = _after_save(section, changes)
@@ -921,7 +1124,22 @@ def settings_save(req: Request) -> Response:
     if section.id == MANGA_AUTO.id and changes.get("manga_archive_auto") is False:
         from webui.pages import manga_archive           # (v5.44.116) switched off: a round of the background stops
         manga_archive.stop_background()
+    if section is MCP:                                  # (v5.44.221) the server as the settings now say
+        return Response.json({"ok": True, "message": _mcp_apply(), "reload": True})
     return Response.json({"ok": True, "message": "Сохранено"})
+
+
+def _mcp_apply() -> str:
+    """The MCP server started, moved or stopped as saved (its key made the first time it is switched on)."""
+    from core import mcp_server
+    from webui import service, settings_store
+    server = service.running()
+    settings = server.settings() if server is not None else {}
+    if settings.get("mcp_enabled") and not settings.get("mcp_token"):
+        settings_store.save({"mcp_token": mcp_server.new_token()})
+        settings = server.settings() if server is not None else settings
+    why = mcp_server.apply(settings)
+    return f"Сохранено, но разъём не открыт: {why}" if why else "Сохранено"
 
 
 def _save_looks(body: dict) -> Response:
@@ -969,6 +1187,21 @@ def settings_act(req: Request) -> Response:
         busy = f"; занято сейчас и оставлено: {result['busy']}" if result.get("busy") else ""
         return Response.json({"ok": True, "message": f"Освобождено {human_size(int(result.get('bytes') or 0))}{busy}",
                               "reload": True})
+    if act in ("vless_check", "xray_get"):              # (v5.44.218) the VLESS subscription
+        return _vless_act(act, s)
+    if act == "ytdlp_get":                              # (v5.44.235) yt-dlp beside the program's Python
+        from core import video_extractor_cli
+        from core.redaction import sanitize_text
+        lines: list = []
+        result = video_extractor_cli.install(lambda text: lines.append(sanitize_text(str(text))[:300]))
+        if not result.get("ok"):
+            return Response.json({"ok": False, "error": "yt-dlp не установлен: " + str(result.get("failed") or
+                                                                                      "остановлено"),
+                                  "show": "\n".join(lines[-40:])}, 409)
+        return Response.json({"ok": True, "message": f"yt-dlp {result.get('version', '')} готов",
+                              "show": "\n".join(lines[-40:]), "reload": True})
+    if act in ("mcp_connect", "mcp_token_new"):         # (v5.44.221) the MCP server
+        return _mcp_act(act, s)
     if act == "pair_code":
         from core.browser_pairing import create_pairing_code
         code = create_pairing_code(s, display_name="Local Booru Companion")
@@ -1027,6 +1260,73 @@ def settings_act(req: Request) -> Response:
             return Response.json({"ok": False, "error": f"Папка не открылась: {exc}"}, 409)
         return Response.json({"ok": True, "message": "Открыто"})
     return Response.json({"ok": False, "error": "Неизвестное действие"}, 400)
+
+
+def _mcp_act(act: str, settings: dict) -> Response:
+    """«Текст для подключения»: what to put into Claude, LM Studio, Open WebUI and Claude Code (the key in it —
+    only here, on request); «Новый ключ»: the old one stops working at once."""
+    import sys
+    from core import mcp_server
+    from webui import settings_store
+    token = str(settings.get("mcp_token") or "")
+    if act == "mcp_token_new" or not token:
+        token = mcp_server.new_token()
+        if not settings_store.save({"mcp_token": token}):
+            return Response.json({"ok": False, "error": "Окно программы не ответило — ключ не сохранён"}, 503)
+        if act == "mcp_token_new":
+            return Response.json({"ok": True, "message": "Новый ключ сохранён",
+                                  "show": "Старый ключ больше не действует. Нажмите «Текст для подключения» и "
+                                          "вставьте новый текст в приложения, подключённые по HTTP."})
+    port = mcp_server.port_of(settings)
+    here = Path(__file__).resolve().parents[2]
+    python = Path(sys.executable)
+    if python.name.lower() == "pythonw.exe":
+        python = python.with_name("python.exe")
+    stdio = {"command": str(python), "args": [str(here / "mcp_stdio.py")]}
+    url = f"http://127.0.0.1:{port}/mcp"
+    lines = [
+        "Claude (приложение для компьютера): Настройки → Разработчик → Изменить конфигурацию — в claude_desktop_config.json:",
+        json.dumps({"mcpServers": {"local-booru": stdio}}, ensure_ascii=False, indent=2),
+        "",
+        "LM Studio: Программа → Install → Edit mcp.json:",
+        json.dumps({"mcpServers": {"local-booru": stdio}}, ensure_ascii=False, indent=2),
+        "",
+        "По HTTP (Open WebUI — Настройки → Внешние инструменты → MCP (Streamable HTTP); LM Studio — то же через «url»):",
+        f"  адрес: {url}",
+        f"  заголовок: Authorization: Bearer {token}",
+        json.dumps({"mcpServers": {"local-booru": {"url": url, "headers": {"Authorization": f"Bearer {token}"}}}},
+                   ensure_ascii=False, indent=2),
+        "",
+        "Claude Code:",
+        f'  claude mcp add --transport http local-booru {url} --header "Authorization: Bearer {token}"',
+        "",
+        "Ключ — как пароль: не выкладывайте этот текст. Через mcp_stdio.py ключ не нужен; без запущенной программы он "
+        "отвечает только чтением.",
+    ]
+    if not settings.get("mcp_enabled"):
+        lines.insert(0, "Сначала включите «Пускать ИИ к программе» и сохраните.\n")
+    return Response.json({"ok": True, "message": "Текст ниже", "show": "\n".join(lines)})
+
+
+def _vless_act(act: str, settings: dict) -> Response:
+    import requests
+    from core import vless_pool
+    from core.redaction import sanitize_text
+    lines: list = []
+    if act == "xray_get":
+        try:
+            vless_pool.get_xray(lines.append)
+        except (OSError, requests.RequestException, KeyError, ValueError) as exc:
+            return Response.json({"ok": False, "error": "Xray не скачан: " + sanitize_text(str(exc))[:200]}, 409)
+        return Response.json({"ok": True, "message": "Xray готов", "show": "\n".join(lines), "reload": True})
+    rows = vless_pool.check(settings, lines.append)
+    names = {"RU": "Россия"}
+    for row in rows:
+        if row["exit"]:
+            lines.append(f"{row['name']} — выход: {names.get(row['exit'], row['exit'])}, {row['seconds']} с")
+        elif row["seconds"] is not None:
+            lines.append(f"{row['name']} — не открылся")
+    return Response.json({"ok": bool(rows), "message": lines[0] if lines else "", "show": "\n".join(lines)})
 
 
 def _move_act(act: str, settings: dict) -> Response:

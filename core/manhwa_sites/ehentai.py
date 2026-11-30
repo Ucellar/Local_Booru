@@ -85,6 +85,10 @@ def is_photo(title: S.TitleRef) -> bool:
         str(tag).strip().casefold().rsplit(":", 1)[-1] == "realporn" for tag in title.tags or ()))
 
 
+# (v5.44.226) the key of the page's «Reload broken image»: ``onclick="return nl('12345-678901')"``
+_RELOAD = re.compile(r"\bnl\(\s*['\"]([0-9A-Za-z-]{1,40})['\"]\s*\)")
+
+
 def _attr(tag: str, key: str) -> str:
     match = re.search(r"\b" + re.escape(key) + r"\s*=\s*([\"'])(.*?)\1", tag, re.I | re.S)
     return html.unescape(match.group(2)).strip() if match else ""
@@ -368,5 +372,9 @@ class EHentai(S.Source):
             raise S.Refused("E-Hentai не отдал картинку страницы")
         if any(part in urlparse(url).path.casefold() for part in ("509.gif", "509.png", "sadpanda")):
             raise S.Refused("E-Hentai ограничил просмотр картинок")
+        # (v5.44.226) «Reload broken image» of the page: the same page with ``nl=<key>`` names another Hentai@Home
+        # server for the picture (what the site's button does) — asked when this server does not give it
+        key = _RELOAD.search(page)
+        reload = (picture.url + ("&" if urlparse(picture.url).query else "?") + "nl=" + key.group(1)) if key else ""
         return S.Picture(url=url, width=S._int(_attr(image, "width")), height=S._int(_attr(image, "height")),
-                         direct_only=True)
+                         direct_only=True, reload=reload)

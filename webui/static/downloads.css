@@ -142,7 +142,7 @@
 
 /* «Готово» */
 .dl .dl-res { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; gap: 4px 12px; padding: 12px 0;
-  border-top: 1px solid var(--dl-line); }
+  border-top: 1px solid var(--dl-line); align-items: start; }
 .dl .dl-res:first-child { border-top: 0; padding-top: 0; }
 .dl .dl-sign { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: var(--panel-2);
   color: var(--muted); }
@@ -170,8 +170,12 @@
 .dl .dl-earlier li.ok::before { background: var(--dl-ok); }
 .dl .dl-earlier li:is(.part, .fail)::before { background: var(--dl-warn); }
 .dl .dl-earlier li time { color: var(--muted); white-space: nowrap; }
-.dl .dl-res-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: flex-start; gap: 8px 14px;
-  max-width: 300px; }
+/* (v5.44.217) a row's actions — one column at its top right, each the column's width: «Открыть» under them, never
+   wherever the wrapping put it (owner: «и что за это пиздец») */
+.dl .dl-res-tools { display: flex; flex-direction: column; align-items: stretch; gap: 8px; width: 260px; }
+.dl .dl-res-tools .dl-btn { justify-content: center; }
+.dl .dl-res-tools select { width: 100%; }
+.dl .dl-res-tools .dl-link { align-self: flex-end; }
 .dl .dl-more { margin-top: 12px; }
 
 /* «Сама программа» */
@@ -219,6 +223,10 @@
   .dl .dl-q > .dl-kind { display: none; }
   .dl .dl-q-main .dl-kind-in { display: inline; }
   .dl .dl-res { grid-template-columns: 26px minmax(0, 1fr); }
-  .dl .dl-res-tools { grid-column: 2; justify-content: flex-start; max-width: none; }
+  .dl .dl-res-tools { grid-column: 2; flex-direction: row; flex-wrap: wrap; align-items: center; width: auto; }
+  .dl .dl-res-tools select { width: auto; max-width: 100%; }
+  .dl .dl-res-tools .dl-link { align-self: center; }
 }
 @media (prefers-reduced-motion: reduce) { .dl .dl-bar i { transition: none; } }
+
+.dl .dl-done-panel select { max-width: 100%; min-width: 0; }

@@ -8,14 +8,17 @@ import re
 from typing import Iterable, Dict, List, Tuple
 
 from core.tag_utils import normalize_tag, canonical_tag_key
+from core.video_probe import VIDEO_EXTS
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
-VIDEO_EXTS = {".mp4", ".webm", ".mkv", ".mov", ".avi"}
 MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS
+# Original folders may contain unrelated project files, including TypeScript .ts/.mts.
+# Only managed media folders use all containers accepted by the video downloader.
+SOURCE_MEDIA_EXTS = IMAGE_EXTS | {".mp4", ".webm", ".mkv", ".mov", ".avi"}
 # Every picture or video type a card may hold.  The gallery opens, copies and plays only these:
 # a downloaded ``.hta`` / ``.exe`` must never reach the program Windows starts for it.
-CARD_FILE_EXTS = MEDIA_EXTS | {".avif", ".bmp", ".jxl", ".tif", ".tiff", ".m4v", ".jfif"}
-CARD_VIDEO_EXTS = VIDEO_EXTS | {".m4v"}
+CARD_FILE_EXTS = MEDIA_EXTS | {".avif", ".bmp", ".jxl", ".tif", ".tiff", ".jfif"}
+CARD_VIDEO_EXTS = VIDEO_EXTS
 COPY_SUFFIX_RE = re.compile(r"\s*\((\d+)\)$")
 
 
@@ -54,7 +57,7 @@ def safe_stat(path: Path) -> Tuple[int, int]:
 
 
 def image_size(path: Path) -> Tuple[int, int]:
-    if is_video(path) or Path(path).suffix.lower() == ".m4v":
+    if is_video(path):
         # the picture size from the file's own headers (core.video_probe; the length is read with it)
         from core.video_probe import probe
         info = probe(path)
@@ -159,7 +162,7 @@ def scan_roots(settings: dict) -> list[Path]:
     return roots
 
 
-def iter_media_files(roots: Iterable[Path], stop_check=None):
+def iter_media_files(roots: Iterable[Path], stop_check=None, *, extensions=MEDIA_EXTS):
     for root in roots:
         root = Path(root)
         if not root.exists():
@@ -167,5 +170,5 @@ def iter_media_files(roots: Iterable[Path], stop_check=None):
         for path in root.rglob("*"):
             if stop_check and stop_check():
                 return
-            if path.is_file() and is_media(path):
+            if path.is_file() and path.suffix.lower() in extensions:
                 yield path

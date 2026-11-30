@@ -13,6 +13,7 @@ from pathlib import Path
 from core import video_library
 from core.external_browser import is_web_url
 from core.tag_utils import normalize_tag
+from core.video_probe import VIDEO_EXTS
 from webui import data, icons
 from webui.html import (
     CATEGORY_ORDER, CATEGORY_TITLES, THUMB_SIZES, category_class, esc, human_count, human_size, page_frame,
@@ -22,15 +23,14 @@ from webui.server import Request, Response
 
 _LOG = logging.getLogger("local_booru.webui")
 
-VIDEO_EXTS = {".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v"}
-
-
 def register(router) -> None:
     router.add("GET", r"/", _home)
     router.add("GET", r"/posts", posts)
     router.add("GET", r"/post/(?P<id>\d+)", post)
     router.add("GET", r"/tags", tags)
     router.add("GET", r"/random", random_post)
+    router.add("GET", r"/api/posts/live", live)            # (v5.44.227) «is the page still the same?»
+    router.add("POST", r"/api/searches", saved_search)     # (v5.44.230) «Сохранить этот поиск» and its ×
 
 
 def _home(req: Request) -> Response:
@@ -135,7 +135,8 @@ def _thumb(item: dict, ctx: dict, index: int) -> str:
                order=ctx["order"], i=index)
     groups = item.get("tag_groups") or {}
     names = [t for values in groups.values() for t in values]
-    title = " ".join(sorted(names)[:80])
+    video_title = item.get("video_download_title") or ""
+    title = video_title or " ".join(sorted(names)[:80])
     ext = Path(str(item.get("path") or "")).suffix.lower()
     is_video = bool(item.get("is_video")) or ext in VIDEO_EXTS
     badges = []
@@ -156,7 +157,8 @@ def _thumb(item: dict, ctx: dict, index: int) -> str:
     ratio = max(0.3, min(3.5, width / height)) if width and height else 1.0
     # The line a look may show over or under the picture: who drew it and who is in it.
     lead = [t for cat in ("artist", "character", "copyright") for t in groups.get(cat, [])][:3]
-    caption = " · ".join(t.replace("_", " ") for t in lead) or ("без тегов" if not names else names[0].replace("_", " "))
+    caption = video_title or " · ".join(t.replace("_", " ") for t in lead) or (
+        "без тегов" if not names else names[0].replace("_", " "))
     info = []
     duration = float(item.get("duration") or 0)
     if is_video and duration > 0:
@@ -236,6 +238,7 @@ def posts(req: Request) -> Response:
                                      page=req.int_arg("page", 1, lo=1)))
     per_page = _per_page(req)
     page = req.int_arg("page", 1, lo=1)
+    base = data.base_token(req.settings)            # before the search: a write meanwhile makes the page ask again
     items, total, files_total = data.search_page(req.settings, ctx["tags"], section=ctx["section"], source=ctx["source"],
                                                  order=ctx["order"], page=page, per_page=per_page)
     add_to = _add_to(req) if ctx["section"] not in {"trash", "no_match"} else None
@@ -245,6 +248,7 @@ def posts(req: Request) -> Response:
         return Response.redirect(url("/posts", page=pages, **ctx, **keep))
     groups = data.sidebar_tags(req.settings, items)
     sidebar = (search_box(ctx["tags"], section=ctx["section"], source=ctx["source"], order=ctx["order"], keep=keep)
+               + _saved_box(ctx)
                + f'<section class="box tags-box"><h3>Теги</h3>{_tag_groups_html(groups, ctx, colors=_tag_colors(req))}</section>'
                + _sources_box(req.settings, ctx) + _order_box(ctx))
     if items:
@@ -268,7 +272,12 @@ def posts(req: Request) -> Response:
             + paginator(page, pages, lambda n: url("/posts", page=n, **ctx, **keep)))
     title = ctx["tags"] or "Галерея"
     # booru.js counts how many pictures fit the window and asks again with that many (``_per_page``)
-    paging = {"per-page": per_page, "page": page, "total": total, "fit-page": "1" if _fits_window(req) else "0"}
+    paging = {"per-page": per_page, "page": page, "total": total, "fit-page": "1" if _fits_window(req) else "0",
+              # (v5.44.227) R — «Случайная» on the list too (the card page has all its keys)
+              "hotkeys": json.dumps({"random": _hotkeys(req)["random"]}),
+              # (v5.44.227) what the page shows and the base it was read from: booru.js asks ``/api/posts/live``
+              # every few seconds and takes the page anew when the word is another one
+              "live": data.page_mark(items, total, files_total), "live-base": base}
     return Response.html(page_frame(title, body, active="posts", search=ctx["tags"], section=ctx["section"],
                                     sidebar=sidebar, top_search=_top_search(ctx, keep), body_data=paging, **_prefs(req)))
 
@@ -386,8 +395,9 @@ def _result_bar(total: int, files_total: int, req: Request) -> str:
     export = (f'<button type="button" class="link" data-action="export-results" data-tags="{esc(ctx["tags"])}" '
               f'data-section="{esc(ctx["section"])}" data-source="{esc(ctx["source"])}" '
               f'title="Теги и источники всех найденных картинок в файл JSON или CSV">экспорт тегов</button>')
-    lucky = (f'<a class="random-link" href="{esc(url("/random", **ctx))}" '
-             f'title="Открыть случайную карточку из найденных">случайная</a>')
+    # (v5.44.227) a button, not a small word (the owner: «в галерее нет кнопки рандом (я не нашел)»); R opens it
+    lucky = (f'<a class="button random-link" href="{esc(url("/random", **ctx))}" '
+             f'title="Открыть случайную картинку из найденных (R)">Случайная</a>')
     # (v5.44.46) the files found come first (the owner: «число плиток должно показывать число файлов найденных с
     # тегами»); when a сборка stands as one tile for several files, the tiles follow — the pages are counted by them
     from webui.pages.post_sets import FILES, TILES, plural
@@ -421,7 +431,8 @@ def empty_words(section: str, settings: dict | None = None) -> tuple[str, str]:
                                                 "сейчас таких нет."),
         "favorites": ("В избранном пока ничего нет", "Откройте картинку и нажмите «В избранное» — она появится здесь."),
         "trash": ("Корзина пуста", "Сюда уходят удалённые карточки — отсюда их можно вернуть."),
-        data.VIDEO_SECTION: ("Длинных видео нет", "Здесь видео библиотеки длиннее, чем выбрано в «Настройки → Видео»."),
+        data.VIDEO_SECTION: ("Длинных видео нет", "Здесь появляются отдельные ролики и фильмы из «Скачать → По ссылке». "
+                            "Для остальных видео библиотеки порог длительности задаётся в «Настройки → Видео»."),
     }
     return words.get(section, ("Здесь пока пусто", "Картинки появятся, когда парсер разберёт папку с ними или "
                                                     "что-нибудь скачается в «Скачать → Галерея (booru)»."))
@@ -526,7 +537,8 @@ def post(req: Request) -> Response:
                 '<button type="button" class="link" data-action="fit-always-fit">Всегда вписывать в окно</button>.'
                 '</span></div>')
     body = f'<div class="post-view">{_sets_box(req, image_id, ctx, index)}{note}{nav}<div class="post-stage">{viewer}</div></div>'
-    title = " ".join(sorted({t for v in item["tag_groups"].values() for t in v})[:8]) or f"Карточка {image_id}"
+    title = (item.get("video_download_title") or " ".join(sorted({t for v in item["tag_groups"].values() for t in v})[:8])
+             or f"Карточка {image_id}")
     from webui import prefs
     stored = prefs.load()
     videos = ctx["section"] == data.VIDEO_SECTION
@@ -592,14 +604,18 @@ def native_video_box(req: Request, attrs: dict, poster_url: str, *, width: int =
     return (f'<div class="native-video"{data_attrs} data-volume="{volume}" data-muted="{1 if muted else 0}" '
             f'data-resume-gap="{video_library.RESUME_GAP:g}" data-resume-end="{video_library.RESUME_END:g}">'
             f'<div class="nv-screen"><img class="{esc(frame_class)} nv-frame" src="{poster_url}" alt=""{dims} '
-            f'data-action="nv-toggle" title="Пауза / пуск (пробел)">{overlay}'
+            # (v5.44.219) no hint over the picture: the window's tooltip stood over the video while the mouse rested
+            # on it (the owner: «выскакивает такая хуйня которая не пропадает»); the bar's ▶ names the key
+            f'data-action="nv-toggle">{overlay}'
             f'<button type="button" class="nv-big" data-action="nv-toggle" aria-label="Смотреть">▶</button>'
             # before the play of an episode watched before: from its beginning instead (booru.js ``showSaved``)
             f'<button type="button" class="nv-restart" data-action="nv-restart" hidden>↺ Сначала</button>'
             # the furthest place reached, when the play is well before it (booru.js)
             f'<button type="button" class="nv-resume" data-action="nv-resume" hidden>▶ Продолжить просмотр '
             f'<span class="nv-resume-at"></span></button>'
-            + (f'<div class="nv-title" aria-hidden="true">{esc(title)}</div>' if title else "") + '</div>'
+            + (f'<div class="nv-title" aria-hidden="true">{esc(title)}</div>' if title else "")
+            # (v5.44.214) a word over the picture for a moment: the volume set by ↑ ↓, a jump by ← → (as Kodik's)
+            + '<div class="nv-osd" aria-hidden="true" hidden></div></div>'
             f'<div class="nv-bar" role="group" aria-label="Видео">'
             # (v5.44.26) line icons of one set (webui/icons.py), not emoji: the button holds both states, CSS shows one
             f'<button type="button" class="nv-play" data-action="nv-toggle" title="Пауза / пуск (пробел)" '
@@ -607,10 +623,17 @@ def native_video_box(req: Request, attrs: dict, poster_url: str, *, width: int =
             f'<span class="nv-time">0:00 / 0:00</span>'
             f'<input type="range" class="nv-seek" min="0" max="1000" step="1" value="0" aria-label="Место в видео">'
             f'<button type="button" class="nv-mute" data-action="nv-mute" data-muted="{1 if muted else 0}" '
-            f'title="Звук (E)" aria-label="{"Включить звук" if muted else "Выключить звук"}">'
+            f'title="Звук (M или E)" aria-label="{"Включить звук" if muted else "Выключить звук"}">'
             f'{icons.SOUND}{icons.MUTED}</button>'
             f'<input type="range" class="nv-volume" min="0" max="100" step="1" value="{volume}" aria-label="Громкость">'
-            f'{bar}<button type="button" class="nv-full" data-action="nv-full" {full} '
+            # (v5.44.214) ⚙ — the voice-overs and subtitles of the file in a menu over the bar (as Kodik's), shown
+            # when there is a choice (booru.js ``renderTracks``)
+            # (v5.44.228) the speed of the play: a click — faster, Shift+click — slower; the keys < and >
+            f'{bar}<button type="button" class="nv-rate" data-action="nv-rate" aria-label="Скорость воспроизведения" '
+            f'title="Скорость: щелчок — быстрее, Shift+щелчок — медленнее (клавиши &lt; и &gt;)">1×</button>'
+            f'<button type="button" class="nv-gear" data-action="nv-gear" hidden aria-expanded="false" '
+            f'title="Озвучка и субтитры" aria-label="Озвучка и субтитры">{icons.SETTINGS}</button>'
+            f'<button type="button" class="nv-full" data-action="nv-full" {full} '
             f'title="Во весь экран ({"F, " if full_key else ""}двойной щелчок; Esc — выйти)" aria-label="Во весь экран">'
             f'{icons.FULL}{icons.UNFULL}</button></div>'
             # the voice-overs and subtitles of the file (and subtitle files next to it): shown when there is a choice
@@ -647,7 +670,8 @@ def _picture_html(item: dict, path: Path, media_url: str) -> str:
 
 
 _HOTKEY_DEFAULTS = {"previous": "A", "next": "D", "favorite": "F", "fit": "W", "volume": "E", "back": "Q",
-                    "fullscreen": "F11", "zoom_in": "+", "zoom_out": "-", "zoom_reset": "0", "notes": "N"}
+                    "fullscreen": "F11", "zoom_in": "+", "zoom_out": "-", "zoom_reset": "0", "notes": "N",
+                    "random": "R"}                 # (v5.44.227) «Случайная»: on the card and on the list
 
 
 def _hotkeys(req: Request) -> dict:
@@ -739,6 +763,9 @@ def _post_nav(req: Request, ctx: dict, index: int, per_page: int, image_id: int 
                      f'<span class="arrow" aria-hidden="true">‹</span><span class="nav-text">Предыдущая</span></a>')
     back_page = index // per_page + 1
     parts.append(f'<a class="nav-back" href="{esc(url("/posts", page=back_page, **ctx))}">К результатам</a>')
+    # (v5.44.227) one more random card of the same search, without going back to the list
+    parts.append(f'<a class="nav-random" href="{esc(url("/random", **ctx))}" '
+                 f'title="Ещё одна случайная картинка из этого поиска (R)">Случайная</a>')
     prefetch = ""
     if next_item:
         href = url(f"/post/{next_item['id']}", i=next_at, **ctx)
@@ -758,6 +785,8 @@ def _post_nav(req: Request, ctx: dict, index: int, per_page: int, image_id: int 
 
 def _info_box(item: dict) -> str:
     rows = [("Номер", str(item["id"]))]
+    if item.get("video_download_title"):
+        rows.append(("Название", item["video_download_title"]))
     if item.get("width") and item.get("height"):
         rows.append(("Размер", f'{int(item["width"])}×{int(item["height"])}'))
     rows.append(("Файл", f'{human_size(item.get("size_bytes") or 0)}, {Path(str(item.get("path") or "")).suffix.lstrip(".") or "?"}'))
@@ -891,6 +920,72 @@ def tags(req: Request) -> Response:
     return Response.html(page_frame("Теги", body, active="tags", subnav=True, section="",
                                     top_search=_top_search({"tags": "", "section": "all", "source": "all", "order": "newest"}),
                                     **_prefs(req)))
+
+
+def _saved_box(ctx: dict) -> str:
+    """(v5.44.230) «Сохранённые поиски» of the side column: the searches kept (``core/saved_searches``) as links,
+    each with its × , and «Сохранить этот поиск» when the page's own search is not among them."""
+    from core import saved_searches
+    kept = saved_searches.listed()
+    mine = saved_searches.find(ctx)
+    rows = []
+    for entry in kept:
+        href = url("/posts", tags=entry["tags"], section=entry["section"], source=entry["source"], order=entry["order"])
+        on = ' class="active" aria-current="page"' if mine and mine["id"] == entry["id"] else ""
+        hint = entry["tags"] or "все картинки раздела"
+        rows.append(f'<li><a href="{esc(href)}"{on} title="{esc(hint)}">{esc(entry["name"])}</a>'
+                    f'<button type="button" class="link saved-forget" data-action="search-forget" '
+                    f'data-id="{esc(entry["id"])}" title="Забыть этот поиск" aria-label="Забыть поиск «{esc(entry["name"])}»">'
+                    f'×</button></li>')
+    keep = ""
+    can_keep = bool(ctx["tags"]) or ctx["section"] != "all" or ctx["source"] != "all"
+    if can_keep and mine is None and ctx["section"] not in {"trash", data.VIDEO_SECTION}:
+        keep = (f'<button type="button" class="link saved-keep" data-action="search-save" '
+                f'data-tags="{esc(ctx["tags"])}" data-section="{esc(ctx["section"])}" data-source="{esc(ctx["source"])}" '
+                f'data-order="{esc(ctx["order"])}" title="Этот поиск станет ссылкой здесь, в колонке">'
+                f'★ Сохранить этот поиск</button>')
+    if not rows and not keep:
+        return ""
+    body = (f'<ul class="saved-list">{"".join(rows)}</ul>' if rows else "") + keep
+    return f'<section class="box saved-box"><h3>Сохранённые поиски</h3>{body}</section>'
+
+
+def saved_search(req: Request) -> Response:
+    """(v5.44.230) «Сохранить этот поиск» ({"action": "save", "tags", "section", "source", "order", "name"}) and
+    its × ({"action": "remove", "id"})."""
+    from core import saved_searches
+    body = req.json()
+    action = str(body.get("action") or "")
+    try:
+        if action == "save":
+            entry = saved_searches.save({key: body.get(key) for key in ("tags", "section", "source", "order", "name")})
+            if entry is None:
+                return Response.json({"ok": False, "error": "Нечего сохранять: поиск пуст"}, 400)
+            return Response.json({"ok": True, "search": entry})
+        if action == "remove":
+            return Response.json({"ok": True, "removed": saved_searches.remove(str(body.get("id") or ""))})
+    except OSError as exc:
+        from core.redaction import sanitize_text
+        return Response.json({"ok": False, "error": "Не записалось: " + sanitize_text(str(exc))}, 500)
+    return Response.json({"ok": False, "error": "Неизвестное действие"}, 400)
+
+
+def live(req: Request) -> Response:
+    """(v5.44.227) «Is the page still the same?» — asked by a page of the gallery every few seconds with the word
+    of the base it was read from (``base``): the same base — «same» at once (no question to the base); else the
+    word of what the page would show now (``data.page_mark``) — the page compares it with its own and takes itself
+    anew when they differ."""
+    ctx = _ctx(req)
+    base = data.base_token(req.settings)
+    if req.arg("base") and req.arg("base") == base:
+        return Response.json({"ok": True, "same": True, "base": base})
+    if ctx["section"] == data.VIDEO_SECTION:
+        return Response.json({"ok": True, "same": True, "base": base})
+    per_page = _per_page(req)
+    page = req.int_arg("page", 1, lo=1)
+    items, total, files_total = data.search_page(req.settings, ctx["tags"], section=ctx["section"], source=ctx["source"],
+                                                 order=ctx["order"], page=page, per_page=per_page, bare=True)
+    return Response.json({"ok": True, "base": base, "mark": data.page_mark(items, total, files_total)})
 
 
 def random_post(req: Request) -> Response:

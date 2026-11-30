@@ -45,8 +45,7 @@ class Fluffle(ReverseService):
         return self.ctx.flag("enable_fluffle", True) and not self.disabled_reason
 
     def per_minute(self) -> float:
-        host = super().per_minute()
-        return min(host, 60.0 / GAP) if host else 60.0 / GAP
+        return super().per_minute(GAP)
 
     def search(self, upload_path) -> ReverseOutcome:
         from core.parser.sites.base import API_VERSION

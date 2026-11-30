@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import threading
+from functools import wraps
 from pathlib import Path
 from typing import Callable
 
@@ -68,7 +69,7 @@ def _skip_big_file(path: Path, settings=None, log=None) -> bool:
     return False
 
 
-def _skip_big_dimensions(path: Path, width: int, height: int, settings=None, log=None) -> bool:
+def skip_big_dimensions(path: Path, width: int, height: int, settings=None, log=None) -> bool:
     max_mp = _setting_float(settings, "local_preflight_max_megapixels", _DEFAULT_MAX_MEGAPIXELS, 1.0, 10000.0)
     megapixels = max(0, int(width)) * max(0, int(height)) / 1_000_000.0
     if megapixels > max_mp:
@@ -118,6 +119,19 @@ def file_md5(path) -> str:
     raise MemoryError(f"not enough memory to hash file with 4 KiB buffer: {path}") from last_memory_error
 
 
+# After-site workers mostly wait on HTTP. Image and video decoders share the same two slots.
+STILL_DECODERS = threading.BoundedSemaphore(2)
+
+
+def _bounded_decode(fn):
+    @wraps(fn)
+    def bounded(*args, **kwargs):
+        with STILL_DECODERS:
+            return fn(*args, **kwargs)
+    return bounded
+
+
+@_bounded_decode
 def file_phash(path, settings=None, log=None) -> str:
     """Memory-safe perceptual hash with file-size and megapixel guards."""
     if imagehash is None:
@@ -128,7 +142,7 @@ def file_phash(path, settings=None, log=None) -> str:
     try:
         with Image.open(path) as img:
             width, height = img.size
-            if _skip_big_dimensions(path, width, height, settings, log):
+            if skip_big_dimensions(path, width, height, settings, log):
                 return ""
             working = img
             try:
@@ -161,6 +175,7 @@ def file_phash(path, settings=None, log=None) -> str:
 WINDOW_STEPS = (0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0)
 
 
+@_bounded_decode
 def window_phashes(path, aspect: float, settings=None, log=None) -> list:
     """(v5.44.15) [(pHash, where)] of the parts of a still picture shaped as a site's preview (``aspect`` =
     width / height): windows along the picture's long side.  e621 makes the preview of a picture wider than 2:1 or
@@ -174,7 +189,7 @@ def window_phashes(path, aspect: float, settings=None, log=None) -> list:
         return []
     try:
         with Image.open(path) as img:
-            if _skip_big_dimensions(path, img.size[0], img.size[1], settings, log):
+            if skip_big_dimensions(path, img.size[0], img.size[1], settings, log):
                 return []
             img.seek(0)
             try:
@@ -205,14 +220,19 @@ def window_phashes(path, aspect: float, settings=None, log=None) -> list:
         return []
 
 
-def danbooru_pixel_hash(path) -> str:
+@_bounded_decode
+def danbooru_pixel_hash(path, settings=None, log=None) -> str:
     """Return Danbooru/ATF-style pixel_hash for static images."""
     path = Path(path)
     try:
         ext = path.suffix.lower()
         if ext in VIDEO_EXTS:
             return file_md5(path).lower()
+        if _skip_big_file(path, settings, log):
+            return ""
         with Image.open(path) as img:
+            if skip_big_dimensions(path, *img.size, settings, log):
+                return ""
             try:
                 if bool(getattr(img, "is_animated", False)) and int(getattr(img, "n_frames", 1) or 1) > 1:
                     return file_md5(path).lower()
@@ -248,7 +268,11 @@ def danbooru_pixel_hash(path) -> str:
             )
             h = hashlib.md5()
             h.update(header.encode("ascii"))
-            h.update(img.tobytes())
+            # Pillow's tobytes builds temporary buffers. Keep that extra allocation bounded.
+            rows = max(1, (1024 * 1024) // (4 * width))
+            for top in range(0, height, rows):
+                with img.crop((0, top, width, min(height, top + rows))) as strip:
+                    h.update(strip.tobytes())
             return h.hexdigest().lower()
     except Exception:
         return ""
@@ -263,6 +287,7 @@ def phash_distance(a, b) -> int:
         return 999
 
 
+@_bounded_decode
 def video_frame_image(path, settings=None, log=None):
     """Extract a searchable jpg frame from videos/GIFs with decode limits."""
     path = Path(path)
@@ -286,7 +311,7 @@ def video_frame_image(path, settings=None, log=None):
         try:
             with Image.open(path) as img:
                 width, height = img.size
-                if _skip_big_dimensions(path, width, height, settings, log):
+                if skip_big_dimensions(path, width, height, settings, log):
                     return path
                 try:
                     frames = int(getattr(img, "n_frames", 1) or 1)
@@ -323,7 +348,7 @@ def video_frame_image(path, settings=None, log=None):
         try:
             width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
             height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-            if width and height and _skip_big_dimensions(path, width, height, settings, log):
+            if width and height and skip_big_dimensions(path, width, height, settings, log):
                 return path
             frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         finally:
@@ -406,6 +431,7 @@ def video_frames(path, settings=None, log=None) -> list:
     return found
 
 
+@_bounded_decode
 def _video_frames(path: Path, settings=None, log=None) -> list:
     try:
         import cv2
@@ -423,7 +449,7 @@ def _video_frames(path: Path, settings=None, log=None) -> list:
         cap.release()
     if not opened:          # (v5.44.36) OpenCV cannot open it: what PyAV reads of its start
         return _site_frames(path, [], settings, log)
-    if width and height and _skip_big_dimensions(path, width, height, settings, log):
+    if width and height and skip_big_dimensions(path, width, height, settings, log):
         return []
     second = int(round(fps)) if 1.0 <= fps <= 240.0 else 25
     out: list = []
@@ -463,13 +489,14 @@ def _site_frames(path: Path, out: list, settings=None, log=None) -> list:
     return out
 
 
+@_bounded_decode
 def _gif_frames(path: Path, settings=None, log=None) -> list:
     if _skip_big_file(path, settings, log):
         return []
     out: list = []
     try:
         with Image.open(path) as img:
-            if _skip_big_dimensions(path, img.size[0], img.size[1], settings, log):
+            if skip_big_dimensions(path, img.size[0], img.size[1], settings, log):
                 return []
             frames = max(1, int(getattr(img, "n_frames", 1) or 1))
             limit = _setting_int(settings, "local_preflight_max_gif_frames", _DEFAULT_MAX_GIF_FRAMES, 1, 1000000)

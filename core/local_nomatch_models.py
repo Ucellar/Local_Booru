@@ -7,6 +7,7 @@ causes destructive actions.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -15,11 +16,25 @@ from core.database.connection import db
 from core.quiet import passed as let_pass
 
 
+_SESSIONS: dict = {}               # model path -> its session, for the program run (v5.44.204)
+_SESSIONS_LOCK = threading.Lock()
+
+
 def _session(model_path: str):
-    import onnxruntime as ort
-    providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-    available = set(ort.get_available_providers())
-    return ort.InferenceSession(str(model_path), providers=[p for p in providers if p in available])
+    """The model's onnxruntime session, made once a run of the program.  (v5.44.204) It was made anew for every file
+    of «Брак»: a model loaded and its memory arena grown again per picture — a candidate of the parser's growth to
+    25 GB (docs/memory/todo.md)."""
+    key = str(model_path)
+    with _SESSIONS_LOCK:
+        known = _SESSIONS.get(key)
+        if known is not None:
+            return known
+        import onnxruntime as ort
+        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        available = set(ort.get_available_providers())
+        session = ort.InferenceSession(key, providers=[p for p in providers if p in available])
+        _SESSIONS[key] = session
+        return session
 
 
 def classify_content(path: str | Path, settings: dict | None = None) -> dict[str, Any]:
@@ -86,7 +101,6 @@ def persist_results(settings: dict | None, *, image_id: int, content: dict[str, 
 # ---------------------------------------------------------------------------
 # Durable optional NO_MATCH analysis lane
 # ---------------------------------------------------------------------------
-import threading
 from core.background_lane import BackgroundLane, EligibilityResult, LaneJob
 
 

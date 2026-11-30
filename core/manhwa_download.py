@@ -104,6 +104,7 @@ from pathlib import Path
 from core import chapter_numbering as N, manhwa_run as R, manhwa_sources as S
 from core import download_telemetry
 from core.manhwa_sites.ehentai import is_photo as ehentai_photo
+from core.file_safety import replace_retrying
 
 _LOG = logging.getLogger("local_booru.manhwa_get")
 
@@ -130,7 +131,7 @@ RESCUE_DEADLINE = 180.0              # (v5.44.146) …and when a download asks t
 TRUST_SEARCH = 600.0                 # (v5.44.146) seconds a search's «тайтла там нет» is not asked again by a download
 # (v5.44.146) how the searches of the other sites are kept (``source.json`` «helpers_rule»): until now a site that had not
 # answered its search was kept as searched — «тайтла там нет» for a week.  What an earlier rule kept is searched anew once
-HELPERS_RULE = 3              # reconsider sites previously rejected for restarted chapter numbers
+HELPERS_RULE = 4              # reconsider previous searches using alternate local names
 
 
 class DownloadError(RuntimeError):
@@ -251,7 +252,7 @@ def folder_for(root: Path, title: S.TitleRef) -> Path:
 ARCHIVE_EXTS = (".zip", ".cbz")
 
 
-def had(folder: Path, site: str) -> dict:
+def had(folder: Path, site: str, *, verify: bool = False) -> dict:
     """What the folder already has: {("id", site id) or ("n", tome, number): its folder}; (v5.44.76) a chapter's
     .zip/.cbz too, and a tome whole («Том 3.cbz», «Berserk v03», a tome's folder of pictures) — ("t", tome): every
     chapter of it is there (the titles of the archive the program did not download — ``core/manga_archive.py``)."""
@@ -262,6 +263,8 @@ def had(folder: Path, site: str) -> dict:
         return out
 
     def note(path: Path) -> None:
+        if verify and not _chapter_present(path):
+            return
         info = {}
         if path.is_dir() and (path / "chapter.json").is_file():
             try:
@@ -299,21 +302,65 @@ def had(folder: Path, site: str) -> dict:
     return out
 
 
-def owned_chapters(folder: Path, title: S.TitleRef) -> dict:
+def owned_chapters(folder: Path, title: S.TitleRef, *, verify: bool = False) -> dict:
     """Photo albums need the complete chapter of their exact gallery."""
     if ehentai_photo(title):
         from core.parser_ehentai_photos import have
         return have(folder, title.key)
-    return had(folder, title.site)
+    return had(folder, title.site, verify=verify)
+
+
+def _chapter_present(path: Path) -> bool:
+    """A terminal watch marker requires chapter content on disk."""
+    from core.manhwa_library import IMG_EXTS
+
+    try:
+        if path.is_file():
+            return path.suffix.lower() in ARCHIVE_EXTS and path.stat().st_size > 0
+        return any(page.suffix.lower() in IMG_EXTS and page.is_file() and page.stat().st_size > 0
+                   for page in path.iterdir())
+    except (OSError, ValueError):
+        return False
+
+
+_WATCH_IDENTITY = ("site", "key", "branch")
+_TERMINAL_CHAPTERS = "terminal_chapters"
+_TERMINAL_RECHECK = 30 * 86400         # A followed, completed source may publish an epilogue later.
+
+
+def _watch_identity(data: dict) -> list:
+    return [str(data.get(key) or "") for key in _WATCH_IDENTITY]
+
+
+def _terminal_at(folder: Path, data: dict) -> bool:
+    marker = data.get(_TERMINAL_CHAPTERS)
+    if (not isinstance(marker, dict) or marker.get("source") != _watch_identity(data)
+            or marker.get("url") != data.get("url")):
+        return False
+    verified = marker.get("checked_at")
+    if not isinstance(verified, (int, float)) or not 0 <= time.time() - verified < _TERMINAL_RECHECK:
+        return False
+    paths = marker.get("paths")
+    return bool(isinstance(paths, list) and paths and all(
+        isinstance(name, str) and Path(name).parts and not Path(name).anchor and ".." not in Path(name).parts
+        and _chapter_present(folder / name) for name in paths))
 
 
 def is_had(have: dict, ch: S.ChapterRef, by_number: bool = False) -> bool:
     """The folder has this chapter: by its site's id, by its tome and number — (v5.44.62) or by the number alone
     (``by_number``: the title counts its chapters through the tomes, so a number is one chapter); (v5.44.76) or its
     whole tome is there."""
-    return ("id", ch.id) in have or (bool(ch.number) and (("n", ch.tome, ch.number) in have or
-                                                            by_number and ("v", ch.number) in have)) or \
-        (bool(ch.tome) and ("t", ch.tome) in have)
+    return any(key in have for key in _chapter_keys(ch, by_number))
+
+
+def _chapter_keys(ch: S.ChapterRef, by_number: bool):
+    yield ("id", ch.id)
+    if ch.number:
+        yield ("n", ch.tome, ch.number)
+        if by_number:
+            yield ("v", ch.number)
+    if ch.tome:
+        yield ("t", ch.tome)
 
 
 # ── (v5.44.62) chapters from other sites ──────────────────────────────────────────────────────────────────────────
@@ -346,6 +393,8 @@ class Helper:
         """(v5.44.163) Its free chapters as the plan looks them up: ({(tome, number): the chapter}, {number: the
         chapter} — the numbers that are one chapter here, when the home site counts through the tomes
         (``through``); else nothing by the number alone: a number is a chapter of each tome)."""
+        if S.chapter_access_paused(self.source):
+            return {}, {}
         if self.mode == "mapped":
             places = {place: c for place, c in self.mapped.items() if c.free}
             return places, {number: c for (_tome, number), c in places.items()} if through else {}
@@ -463,7 +512,9 @@ def plan(title: S.TitleRef, home: S.Source, chapters: list, helpers: list) -> li
     for ch in chapters:
         offers = []
         for helper, by_place, by_number in reach:
-            ref = (by_place.get((ch.tome, ch.number)) or by_number.get(ch.number)) if ch.number else None
+            ref = by_place.get((ch.tome, ch.number)) if ch.number else None
+            if ref is None and ch.number.isdecimal():
+                ref = by_number.get(ch.number)
             if ref is not None:
                 offers.append((helper, ref))
         offers.sort(key=lambda o: S.withheld(o[0].source.label))   # (v5.44.136) a site that gives the program no
@@ -612,13 +663,16 @@ def _ask(net: S.Net, asked: _Asked, title: S.TitleRef, chapters: list, *, team: 
     language = title.language or "ru"
     try:
         if asked.entry is not None:
-            other = site.title(net, str(asked.entry["key"]))
-        else:
+            try:
+                other = site.title(net, str(asked.entry["key"]))
+            except S.Missing:
+                pass
+        if other is None or not S.same_title(title, other):
             say(f"Ищу этот тайтл на {site.label}")
             other = S.find_same(net, site, title)
             searched = True
             if other is None:
-                say(f"{site.label}: этого тайтла там нет")
+                say(f"{site.label}: совпадение по названию не подтверждено")
         if other is not None and asked.chapters:
             best = helper_branch(site, other, team, language)
             if best is None and getattr(site, "languages", False):
@@ -817,6 +871,10 @@ class Found:
             helpers.append({"site": h.source.name, "site_label": h.source.label, "title": h.title.title,
                             "url": h.title.url, "gives": len(mine), "first": mine[0].label if mine else "",
                             "last": mine[-1].label if mine else ""})
+        notes = list(self.notes)
+        if any(S.chapter_access_paused(source) for source in
+               [S.by_name(self.title.site), *(helper.source for helper in self.helpers)]):
+            notes.append(S.CHAPTER_ACCESS_PAUSED)
         info = self.about or self.title                  # (v5.44.112) the description and the facts: Remanga's first
         return {
             "site": self.title.site, "site_label": getattr(S.by_name(self.title.site), "label", self.title.site),
@@ -840,7 +898,7 @@ class Found:
             "helpers": helpers, "helpers_on": self.helpers_on, "helpers_asked": self.asked_helpers,
             "asking": list(self.asking), "late": list(self.late),     # (v5.44.117) the other sites, asked at once
             "follow": self.follow_on,                                  # (v5.44.116) the box «Новые главы» ticked by it
-            "licensed": self.title.licensed, "notes": list(self.notes), "asked": self.asked,
+            "licensed": self.title.licensed, "notes": notes, "asked": self.asked,
             "kind": self.kind, "folder": self.folder, "cover": bool(self.cover), "eh_photo": ehentai_photo(self.title),
             "first": self.chapters[0].label if self.chapters else "", "last": self.chapters[-1].label if self.chapters else "",
             "updated": _date(self.chapters[-1].date) if self.chapters else "",      # (v5.44.87) the newest one's date
@@ -879,10 +937,19 @@ def look(url: str, settings: dict, *, branch: str = "", net: "S.Net | None" = No
     net = net or S.Net()
     say = say or (lambda _text: None)
     notes, asked = [], ""
+    watch_remanga = (not elsewhere and source.name == "remanga" and stored
+                    and stored.get("site") == source.name and stored.get("url") == url)
     try:
-        title = source.title(net, key)
+        try:
+            title = source.title(net, key)
+        except S.Missing as exc:
+            if not watch_remanga:
+                raise
+            title = source.moved_title(net, stored)
+            if title is None:
+                raise DownloadError(f"{exc}. Новый адрес тайтла по каталогу ReManga не подтверждён") from exc
     except (S.Closed, S.Refused, S.Missing) as exc:   # (v5.44.72) the link's site lets no program in, or not to this
-        if isinstance(exc, S.Missing) and not elsewhere:     # title; (v5.44.112) or has it no more (404) — (v5.44.115)
+        if watch_remanga or (isinstance(exc, S.Missing) and not elsewhere):     # title; (v5.44.112) or has it no more (404) — (v5.44.115)
             raise DownloadError(str(exc)) from exc           # not at night nor in the queue: no person to say «тот ли»
         asked = source.label
         source, title, note = _by_link_name(net, source, key, exc, say, name=name)
@@ -1276,7 +1343,10 @@ def _chapter(net: S.Net, take: Take, folder: Path, k: int, halt, night: bool = F
     base = folder / LB_DIR / PARTIAL
     partial = base / (f"{name} ({title.site})" if take.helped else name)
     partial.mkdir(parents=True, exist_ok=True)
-    pictures = source.pictures(net, title, ref)
+    try:
+        pictures = source.pictures(net, title, ref)
+    except S.Missing as exc:
+        raise S.ChapterMissing(str(exc)) from exc
     R.item(k, state="going", pages=len(pictures), got=0)
     referer = source.referer(title)
     done: dict = {}
@@ -1302,7 +1372,7 @@ def _chapter(net: S.Net, take: Take, folder: Path, k: int, halt, night: bool = F
         path = partial / f"{n:03d}{ext}"
         tmp = path.with_suffix(path.suffix + ".part")
         download_telemetry.record(disk=tmp.write_bytes(data))
-        os.replace(tmp, path)
+        replace_retrying(tmp, path)
         R.add_bytes(len(data))
         came(n)
         return n, path
@@ -1329,7 +1399,7 @@ def _chapter(net: S.Net, take: Take, folder: Path, k: int, halt, night: bool = F
     (partial / "chapter.json").write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
     target, n = folder / name, 2
     while target.exists():
-        if is_had(owned_chapters(folder, title), ch):
+        if is_had(owned_chapters(folder, title, verify=night), ch):
             shutil.rmtree(partial, ignore_errors=True)            # the same chapter came meanwhile
             return target.name
         target = folder / f"{name} ({n})"
@@ -1382,7 +1452,7 @@ def _write_title(net: S.Net, source: S.Source, found: Found, folder: Path, *, st
             return
     tmp = info_path.with_suffix(".json.part")
     tmp.write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, info_path)
+    replace_retrying(tmp, info_path)
     if not has_cover and not stop_check:
         _first_cover(found, folder)
 
@@ -1420,35 +1490,43 @@ ENDED: list = []      # (v5.44.120) fn(found, result) at the end of every downlo
 
 def _looked(found: Found, home: S.Source, use: bool, missed: dict[int, Take], refused: dict[int, set[str]]) -> str:
     """Report catalogue matches and observed access refusals for the chapters that did not finish."""
-    if not use:
-        return "Другие сайты не спрашивались — галочка «брать с других сайтов» снята"
-    if (found.title.language or "ru") != "ru":
-        return ""
+    names = {option.source.name: option.source for take in missed.values() for option in R.options_of(take)
+             if option.source is not None}
+    helpers = found.helpers if use and (found.title.language or "ru") == "ru" else []
     matches: dict[str, int] = {}
     denials: dict[str, int] = {}
     for index, take in missed.items():
-        for site in {option.source.name for option in R.options_of(take) if option.source is not None}:
+        denied = refused.get(index, ())
+        for site in {option.source.name for option in R.options_of(take)
+                     if option.source is not None and not S.chapter_access_paused(option.source)} - set(denied):
             matches[site] = matches.get(site, 0) + 1
-        for site in refused.get(index, ()):
+        for site in denied:
             denials[site] = denials.get(site, 0) + 1
     parts = []
-    if found.helpers:
+    if helpers:
         by_site = ", ".join(f"{helper.source.label} {matches.get(helper.source.name, 0)}/{len(missed)}"
-                            for helper in found.helpers)
-        parts.append(f"совпадения в списках глав — {by_site}")
-    silent = found.unanswered_helpers
+                            for helper in helpers if not S.chapter_access_paused(helper.source))
+        if by_site:
+            parts.append(f"совпадения в списках глав без подтверждённого отказа — {by_site}")
+    silent = found.unanswered_helpers if use else []
     if silent:
         parts.append(f"{', '.join(silent)} — не ответил" + ("" if len(silent) == 1 else "и"))
     have = {h.source.name for h in found.helpers}
-    searched = set(found.helper_record.get("helpers_sites") or [])
+    searched = set(found.helper_record.get("helpers_sites") or []) if use else set()
     absent = [site.label for site in S.readable() if site.name != home.name and site.name in searched
               and site.name not in have and site.label not in silent]
     if absent:
         parts.append(f"на {', '.join(absent)} не подтверждён подходящий список глав")
     notes = ["Другие сайты: " + "; ".join(parts)] if parts else []
-    sources = [home, *(helper.source for helper in found.helpers)]
+    if not use:
+        notes.append("Другие сайты не спрашивались — галочка «брать с других сайтов» снята")
+    sources = {source.name: source for source in [home, *(helper.source for helper in helpers)]}
+    sources.update(names)
+    sources = list(sources.values())
     if blocked := ", ".join(f"{site.label} ({denials[site.name]})" for site in sources if site.name in denials):
         notes.append("Отказы при загрузке глав — " + blocked)
+    if any(S.chapter_access_paused(site) for site in sources):
+        notes.append(S.CHAPTER_ACCESS_PAUSED)
     return ". ".join(notes)
 
 
@@ -1476,7 +1554,7 @@ def download(found: Found, *, chapters: list | None = None, follow: bool = True,
     source = S.by_name(found.title.site)
     folder = Path(found.folder)
     try:                     # (v5.44.107) the folder as it is now: a download that waited in the queue was found before
-        found.have = owned_chapters(folder, found.title)  # the one ahead of it might have put chapters there
+        found.have = owned_chapters(folder, found.title, verify=night and _finished_title(found.title))
     except OSError as exc:
         _LOG.info("the folder %s not read again before its download: %s", folder, exc)
     new = found.new(use)
@@ -1485,28 +1563,114 @@ def download(found: Found, *, chapters: list | None = None, follow: bool = True,
     locked = [t for t in wanted if needs_sign_in(t)]    # (v5.44.96) HentaiLib's without a sign-in: not asked
     wanted = [t for t in wanted if not needs_sign_in(t)]
     paid = found.waiting(use)
-    R.begin(found.title.title, found.title.site, str(folder), wanted, kind=found.kind)
+
     _write_title(net, source, found, folder)
     stored = read_source(folder)
-    chapter_source = (found.title.site, found.title.key, found.branch.id if found.branch else "")
+    chapter_source = _found_identity(found)
+    same_watch_source = _watch_identity(stored) == chapter_source
+    old_waiting = stored.get("waiting")
+    now = int(_now())
+    previous = stored.pop("unavailable_chapter_sources", {})
+    unavailable = {key: until for key, until in previous.items()
+                   if isinstance(until, (int, float)) and until > now} if same_watch_source and isinstance(previous, dict) else {}
+    postponed = 0
+    if night and unavailable:
+        eligible = [t for t in wanted if any(_source_key(o) not in unavailable for o in R.options_of(t))]
+        postponed = len(wanted) - len(eligible)
+        if postponed:
+            say(f"Ранее недоступные главы до следующей проверки: {postponed}")
+        wanted = eligible
+    R.begin(found.title.title, found.title.site, str(folder), wanted, kind=found.kind)
+    stored.pop(_TERMINAL_CHAPTERS, None)
     deferred = stored.pop("deferred_chapters", None)
     priority = []
-    if tuple(stored.get(key, "") for key in ("site", "key", "branch")) == chapter_source and isinstance(deferred, list):
+    if same_watch_source and isinstance(deferred, list):
         priority = list(dict.fromkeys(cid for cid in deferred if isinstance(cid, str)))
+    record = _download_record(found, stored, use=use, new=new, chosen=chosen, paid=paid, follow=follow, night=night,
+                              retry=retry, same_watch_source=same_watch_source, chapter_source=chapter_source,
+                              priority=priority, unavailable=unavailable)
+    write_source(folder, record)
+    _say_plan(say, source, paid=paid, wanted=wanted, record=record, locked=locked, new=new, postponed=postponed)
+    if start_paused:                               # paused when the program closed: paused again
+        R.pause()
+        say("ПАУЗА с прошлого запуска — «Продолжить», чтобы качать дальше")
+    team = found.branch.name if found.branch and not getattr(source, "languages", False) else ""
+    rescue = _Rescue(found, net, source, use=use, chosen=chosen, wanted=wanted, locked=locked, record=record,
+                     team=team, say=say, stop_check=stop_check)
+    try:                                           # «Пауза»: the strips on their way come, the next ones wait
+        run = R.go(wanted, _chapter_fetcher(net, folder, night=night, unavailable=unavailable, now=now), say=say,
+                   stop_check=stop_check, rescue=rescue, hold=hold, priority=priority)
+    finally:
+        R.resume()
+    if rescue.asked:                               # (v5.44.146) the sites asked meanwhile: what waits for a site now
+        paid = found.waiting(use)
+        record["waiting"] = [{"id": c.id, "label": c.label, "free_at": c.free_at} for c in paid]
+    return _finish_download(found, folder, record, run, source=source, use=use, wanted=wanted, new=new,
+                            locked=locked, paid=paid, priority=priority, unavailable=unavailable, night=night,
+                            same_watch_source=same_watch_source, chapter_source=chapter_source,
+                            old_waiting=old_waiting, say=say, stop_check=stop_check, hold=hold)
+
+
+def _source_key(take) -> str:
+    """A chapter's place on one site (which site, which title there, which chapter) — what ``unavailable`` keeps."""
+    return json.dumps([take.source.name, take.title.key, take.ref.id, take.ref.tome,
+                       take.ref.number, take.ref.date], ensure_ascii=False)
+
+
+def not_given(stored: dict, found: Found, takes: "list | None" = None, now: "int | None" = None) -> dict:
+    """(v5.44.232) {a chapter's id: when it is asked again} — the new chapters of the title (``takes``, else every
+    new one) every one of whose sites did not give them to the program a while ago: gone there, withheld from
+    programs, paid now (``unavailable_chapter_sources`` of its ``.lb/source.json``, kept by :func:`_chapter_fetcher`
+    for a week).  The nightly round does not ask them until then (:func:`_round` does not begin a download of a
+    title that has such chapters alone), and the title's page says so.  {} — of another site or branch than the
+    folder's note is of."""
+    previous = (stored or {}).get("unavailable_chapter_sources")
+    if not isinstance(previous, dict) or not previous or _watch_identity(stored) != _found_identity(found):
+        return {}
+    when = int(_now()) if now is None else int(now)
+    live = {key: until for key, until in previous.items() if isinstance(until, (int, float)) and until > when}
+    if not live:
+        return {}
+    out = {}
+    for take in (found.new(found.helpers_on) if takes is None else takes):
+        untils = [live.get(_source_key(o)) for o in R.options_of(take) if o.source is not None]
+        if untils and all(untils):
+            out[take.id] = int(min(untils))
+    return out
+
+
+def day_of(stamp) -> str:
+    """«05.12» — the day of a moment (the computer's clock), for the words of a title that waits."""
+    return time.strftime("%d.%m", time.localtime(float(stamp)))
+
+
+def _download_record(found: Found, stored: dict, *, use: bool, new: list, chosen, paid: list, follow: bool,
+                     night: bool, retry: bool, same_watch_source: bool, chapter_source, priority: list,
+                     unavailable: dict) -> dict:
+    """What ``.lb/source.json`` keeps of the title as this download begins (:func:`download`)."""
     record = {**stored, "site": found.title.site, "key": found.title.key, "url": found.title.url,
               "branch": chapter_source[2], "branch_name": found.branch.name if found.branch else "",
-              "follow": bool(follow), "kind": found.kind, "title": found.title.title,
+              "follow": follow_choice(stored) if night and same_watch_source else bool(follow),
+              "kind": found.kind, "title": found.title.title,
               "added_at": stored.get("added_at") or int(_now()),
               "waiting": [{"id": c.id, "label": c.label, "free_at": c.free_at} for c in paid],
               **found.helper_record, "helpers_on": use, "licensed": found.title.licensed,
               "skipped": sorted(t.id for t in new if chosen is not None and t.id not in chosen)}
+    if found.title.site == "remanga" and found.title.site_id:
+        record["remanga_title_id"] = found.title.site_id
     if retry:                                      # (v5.44.120) the skipped ones as they were, less the ones retried
         record["skipped"] = sorted(str(x) for x in stored.get("skipped") or [] if str(x) not in (chosen or set()))
     if not record["skipped"]:
         record.pop("skipped")
     if priority:
         record["deferred_chapters"] = priority
-    write_source(folder, record)
+    if unavailable:
+        record["unavailable_chapter_sources"] = unavailable
+    return record
+
+
+def _say_plan(say, source, *, paid: list, wanted: list, record: dict, locked: list, new: list, postponed: int) -> None:
+    """The lines of the journal before the chapters come: the paid ones, the ones from other sites, the left out."""
     if paid and not any(c.free_at for c in paid):
         say(f"Платных глав, которых пока нет бесплатно ни на одном из сайтов: {len(paid)} — программа их не покупает; "
             "появятся бесплатно — скачает сама")
@@ -1521,43 +1685,58 @@ def download(found: Found, *, chapters: list | None = None, follow: bool = True,
         say(f"Не отмечено: {len(record['skipped'])} — их программа сама не скачивает (ночью — только новые главы)")
     if locked:
         say(f"{locked[0].source.sign_in_words()} — глав ждут входа: {len(locked)}")
-    elif not wanted:
+    elif not wanted and not postponed:
         say("Новых бесплатных глав нет — всё уже в папке" if not new else "Глав к скачиванию не отмечено")
-    if start_paused:                               # paused when the program closed: paused again
-        R.pause()
-        say("ПАУЗА с прошлого запуска — «Продолжить», чтобы качать дальше")
-    asked_more = False
-    team = found.branch.name if found.branch and not getattr(source, "languages", False) else ""
 
-    def rescue(k, left, why=""):
-        """(v5.44.146) The other sites asked once more, once a download (``manhwa_run.go``): chapter ``k`` has come
-        from none of the sites that had it (``why`` — their words) — or (None) the chapters are done and some wait
-        for a free site, «скачать все».  Asked — for a chapter: every other site that is not one of the title's sites
-        already (the ones a search of before did not find it on too); for the chapters that wait: the sites that did
-        not answer when the title was found, and the ones not asked at all (:func:`_helper_plan` by what the title
-        keeps) — at once, :data:`RESCUE_DEADLINE` seconds at most.  -> ({place: the take with more sites}, [takes to
-        add]) or None."""
-        nonlocal asked_more
-        if asked_more or not use or stop_check():
+
+def _chapter_fetcher(net: S.Net, folder: Path, *, night: bool, unavailable: dict, now: int):
+    """``fetch(take, k, halt)`` for ``manhwa_run.go``: a chapter's pages from one site; a site that has not the chapter
+    (gone, withheld, paid now) is not asked for it again for a week by the nightly round (``unavailable``)."""
+    def fetch_chapter(take, k, halt):
+        key = _source_key(take)
+        if night and key in unavailable:
+            raise S.ChapterMissing("источник недавно не дал эту главу")
+        try:
+            result = _chapter(net, take, folder, k, halt, night=night)
+        except (S.ChapterMissing, S.Withheld):
+            unavailable[key] = now + 7 * 86400
+            raise
+        except S.Paid as exc:
+            if str(exc) == getattr(take.source, "GONE", None):
+                unavailable[key] = now + 7 * 86400
+            raise
+        if result:
+            unavailable.pop(key, None)
+        return result
+    return fetch_chapter
+
+
+class _Rescue:
+    """(v5.44.146) The other sites asked once more, once a download (``manhwa_run.go``): chapter ``k`` has come
+    from none of the sites that had it (``why`` — their words) — or (None) the chapters are done and some wait
+    for a free site, «скачать все».  Asked — for a chapter: every other site that is not one of the title's sites
+    already (the ones a search of before did not find it on too); for the chapters that wait: the sites that did
+    not answer when the title was found, and the ones not asked at all (:func:`_helper_plan` by what the title
+    keeps) — at once, :data:`RESCUE_DEADLINE` seconds at most.  -> ({place: the take with more sites}, [takes to
+    add]) or None.  ``wanted`` and ``record`` are the download's own (changed in place); ``asked`` — the sites were
+    asked (what waits for a site is counted again after the download)."""
+
+    def __init__(self, found: Found, net: S.Net, source, *, use: bool, chosen, wanted: list, locked: list,
+                 record: dict, team: str, say, stop_check):
+        self.found, self.net, self.source, self.use, self.chosen = found, net, source, use, chosen
+        self.wanted, self.locked, self.record, self.team = wanted, locked, record, team
+        self.say, self.stop_check = say, stop_check
+        self.asked = False
+        self._had: set = set()
+
+    def __call__(self, k, left, why=""):
+        found, wanted, say = self.found, self.wanted, self.say
+        if self.asked or not self.use or self.stop_check():
             return None
-        if k is None and (chosen is not None or not found.waiting(True)):
+        if k is None and (self.chosen is not None or not found.waiting(True)):
             return None                            # nothing waits for a site (or the page ticked its chapters itself)
-        asked_more = True
-        kept = dict(found.helper_record)
-        if k is not None and _now() - float(kept.get("helpers_at") or 0) > TRUST_SEARCH:
-            # a chapter no site known gave: every other site is asked, the ones searched before too — «тайтла там
-            # нет» of days ago may be no longer so, and until 5.44.146 a site that had not answered its search was
-            # kept as searched (for a week); a search of minutes ago (this title's «Найти») is taken as it is.
-            # Chapters that only wait for a free site (``k`` None) — as the title keeps it: a title with paid
-            # chapters would search every site every night
-            kept.update(helpers_at=0, helpers_sites=[], helpers_rule=HELPERS_RULE)
-        sites = _helper_plan(source, found.title, kept)
-        if sites is None:
-            return None
-        have = {h.source.name: h for h in found.helpers}
-        asking = [_Asked(site, entry, done=True, other=have[site.name].title, helper=have[site.name])
-                  if site.name in have else _Asked(site, entry) for site, entry in sites.sites]
-        fresh = [a for a in asking if not a.done]
+        self.asked = True
+        sites, asking, fresh = self._plan(k)
         if not fresh:
             return None
         names = ", ".join(a.site.label for a in fresh)
@@ -1569,21 +1748,50 @@ def download(found: Found, *, chapters: list | None = None, follow: bool = True,
         else:
             say(f"Глав, которых нет бесплатно ни на одном из ответивших сайтов: {len(found.waiting(True))}. Спрашиваю "
                 f"ещё раз остальные сайты: {names} (жду до {minutes} мин)")
-        _ask_all(net, fresh, found.title, found.chapters, team=team, say=say, deadline=RESCUE_DEADLINE)
-        if stop_check():
+        _ask_all(self.net, fresh, found.title, found.chapters, team=self.team, say=say, deadline=RESCUE_DEADLINE)
+        if self.stop_check():
             return None
+        self._take_answers(sites, asking, fresh)
+        return self._swaps(k, left)
+
+    def _plan(self, k):
+        """The sites to ask: (the plan, every one of them, the ones not asked yet) — (None, [], []) when none."""
+        found = self.found
+        kept = dict(found.helper_record)
+        if k is not None and _now() - float(kept.get("helpers_at") or 0) > TRUST_SEARCH:
+            # a chapter no site known gave: every other site is asked, the ones searched before too — «тайтла там
+            # нет» of days ago may be no longer so, and until 5.44.146 a site that had not answered its search was
+            # kept as searched (for a week); a search of minutes ago (this title's «Найти») is taken as it is.
+            # Chapters that only wait for a free site (``k`` None) — as the title keeps it: a title with paid
+            # chapters would search every site every night
+            kept.update(helpers_at=0, helpers_sites=[], helpers_rule=HELPERS_RULE)
+        sites = _helper_plan(self.source, found.title, kept)
+        if sites is None:
+            return None, [], []
+        have = {h.source.name: h for h in found.helpers}
+        self._had = set(have)                      # the sites the title had before: «Нашлось на других сайтах» names
+        asking = [_Asked(site, entry, done=True, other=have[site.name].title, helper=have[site.name])
+                  if site.name in have else _Asked(site, entry) for site, entry in sites.sites]
+        return sites, asking, [a for a in asking if not a.done]
+
+    def _take_answers(self, sites, asking: list, fresh: list) -> None:
+        found = self.found
         found.helpers, found.helper_record = _helpers_of(sites, asking)
         found.asked_helpers = True
         found.late = [a.site.label for a in fresh if a.late]
         retried = {a.site.label for a in fresh}
         found.unanswered_helpers = [label for label in found.unanswered_helpers if label not in retried]
         found.unanswered_helpers.extend(a.site.label for a in fresh if a.failed)
-        record.update(found.helper_record)
+        self.record.update(found.helper_record)
         try:                                       # «Читать» keeps the title's chapters by their places in the list
             from core import manga_online
             manga_online.ONLINE.forget_title(found)
         except Exception as exc:  # noqa: BLE001 - the reader's own memory: the download goes on all the same
             _LOG.warning("the reader's kept chapters of %s not let go: %s", found.title.title, exc)
+
+    def _swaps(self, k, left):
+        """The chapters the sites asked gave: ``wanted`` changed in place — (swaps, added) or None."""
+        found, wanted = self.found, self.wanted
         now = found.takes(True)
         by_id = {t.id: t for t in now}
         by_place = {(t.ch.tome, t.ch.number): t for t in now if t.ch.number}
@@ -1597,31 +1805,34 @@ def download(found: Found, *, chapters: list | None = None, follow: bool = True,
             if {o.source.name for o in R.options_of(other) if o.source is not None} - before:
                 swaps[place] = wanted[place] = other
         added: list = []
-        if chosen is None:                         # «скачать все»: what waited for a free site and has one now
-            ours = {t.id for t in wanted} | {t.id for t in locked}
-            places = {(t.ch.tome, t.ch.number) for t in [*wanted, *locked] if t.ch.number}
-            left_out = {str(x) for x in record.get("skipped") or []}
+        if self.chosen is None:                    # «скачать все»: what waited for a free site and has one now
+            ours = {t.id for t in wanted} | {t.id for t in self.locked}
+            places = {(t.ch.tome, t.ch.number) for t in [*wanted, *self.locked] if t.ch.number}
+            left_out = {str(x) for x in self.record.get("skipped") or []}
             added = [t for t in now if t.source is not None and t.id not in ours and t.id not in left_out
                      and not (t.ch.number and (t.ch.tome, t.ch.number) in places)
                      and not found.is_had(t.ch) and not needs_sign_in(t)]
             wanted.extend(added)
         if not swaps and not added:
-            say("Остальные сайты этих глав не дали")
+            self.say("Остальные сайты этих глав не дали")
             return None
         gave = ", ".join(dict.fromkeys(o.source.label for t in [*swaps.values(), *added] for o in R.options_of(t)
-                                       if o.source is not None and o.source.name not in have and o.helped))
-        say(f"Нашлось на других сайтах ({gave}): глав — {len(swaps) + len(added)}; качаю оттуда")
+                                       if o.source is not None and o.source.name not in self._had and o.helped))
+        self.say(f"Нашлось на других сайтах ({gave}): глав — {len(swaps) + len(added)}; качаю оттуда")
         return swaps, added
-    try:                                           # «Пауза»: the strips on their way come, the next ones wait
-        run = R.go(wanted, lambda take, k, halt: _chapter(net, take, folder, k, halt, night=night), say=say,
-                   stop_check=stop_check, rescue=rescue, hold=hold, priority=priority)
-    finally:
-        R.resume()
+
+
+def _finish_download(found: Found, folder: Path, record: dict, run: dict, *, source, use: bool, wanted: list,
+                     new: list, locked: list, paid: list, priority: list, unavailable: dict, night: bool,
+                     same_watch_source: bool, chapter_source, old_waiting, say, stop_check, hold) -> dict:
+    """After the chapters (:func:`download`): what did not come and why, ``.lb/source.json`` as it is now, the
+    archive's counts, the result for the page and «Загрузки → Готово»."""
+    if unavailable:
+        record["unavailable_chapter_sources"] = unavailable
+    else:
+        record.pop("unavailable_chapter_sources", None)
     got = [name for _k, name, _take in run["got"]]
     others = sum(1 for _k, _name, take in run["got"] if take.helped)
-    if asked_more:                                 # (v5.44.146) the sites asked meanwhile: what waits for a site now
-        paid = found.waiting(use)
-        record["waiting"] = [{"id": c.id, "label": c.label, "free_at": c.free_at} for c in paid]
     looked = ""
     if not run["stopped"] and run["failed"]:
         completed = {k for k, _name, _take in run["got"]}
@@ -1644,6 +1855,13 @@ def download(found: Found, *, chapters: list | None = None, follow: bool = True,
     if night:                                      # (v5.44.119) the round's look at this title and what it brought
         record["night_at"] = record["checked_at"]
         record["night_got"] = [take.label for _k, _name, take in run["got"]]
+        current = read_source(folder)
+        if _watch_identity(current) == chapter_source:
+            record["follow"] = follow_choice(current)
+            if same_watch_source and not (run["stopped"] or run["failed"] or run["gave_up"] or locked or stop_check()):
+                _reconcile_terminal(folder, record, found, use, old_waiting)
+                if stop_check():
+                    record.pop(_TERMINAL_CHAPTERS, None)
     write_source(folder, record)
     _clean_partial(folder)
     if record.get("archive"):                      # (v5.44.76) a title of the archive: «Из архива» shows it as it is now
@@ -1717,8 +1935,59 @@ def _closing() -> bool:
     return is_shutting_down()
 
 
+def _found_identity(found: Found) -> list:
+    return [found.title.site, found.title.key, found.branch.id if found.branch else ""]
+
+
+def _finished_title(title: S.TitleRef) -> bool:
+    status = (title.status or "").strip().casefold().replace("ё", "е")
+    return status in {"завершен", "завершена", "завершено", "закончен", "закончена", "закончено", "completed"}
+
+
+def _keep_unlisted_waits(data: dict, found: Found, old_waiting, have: dict) -> bool:
+    """A chapter absent from a later list has not been confirmed free or removed from the title."""
+    listed_ids = {chapter.id for chapter in found.chapters}
+    unlisted = [chapter for chapter in old_waiting if isinstance(chapter, dict)
+                and isinstance(cid := chapter.get("id"), str) and cid
+                and cid not in listed_ids and ("id", cid) not in have] if isinstance(old_waiting, list) else []
+    if unlisted:
+        data["waiting"].extend(unlisted)
+    return bool(unlisted)
+
+
+def _reconcile_terminal(folder: Path, data: dict, found: Found, helpers: bool, old_waiting) -> None:
+    """Confirm a finished source only after its final chapter plan is present on disk."""
+    data.pop(_TERMINAL_CHAPTERS, None)
+    if found.asked or _watch_identity(data) != _found_identity(found):
+        return
+    finished = _finished_title(found.title)
+    if not finished and not old_waiting:
+        return
+    have = owned_chapters(folder, found.title, verify=finished)
+    unlisted_waits = _keep_unlisted_waits(data, found, old_waiting, have)
+    if (not finished or not found.chapters or found.late or found.unanswered_helpers or unlisted_waits
+            or S.chapter_access_paused(S.by_name(found.title.site))):
+        return
+    ids = [chapter.id for chapter in found.chapters]
+    if any(not isinstance(cid, str) or not cid.strip() for cid in ids) or len(set(ids)) != len(ids):
+        return
+    by_number = found.by_number()
+    paths = set()
+    for take in found.takes(helpers):
+        for key in _chapter_keys(take.ch, by_number):
+            path = have.get(key)
+            if path is not None:
+                paths.add(path.relative_to(folder).as_posix())
+                break
+        else:
+            return
+    if paths:
+        data[_TERMINAL_CHAPTERS] = {"source": _watch_identity(data), "url": data.get("url"), "paths": sorted(paths),
+                                    "checked_at": int(time.time())}
+
+
 def watch_round(settings: dict, *, say=None, stop_check=None, net: "S.Net | None" = None, closing=None,
-                here=None, give_way=None) -> dict:
+                here=None, give_way=None, force: bool = False) -> dict:
     """Every followed title: its site asked for chapters, the new free ones (and the paid ones that became free)
     downloaded.  Kept as done in ``manhwa_watch.json`` — (v5.44.116) a stopped one too, unless ``closing()`` says the
     stop is the program's closing (then the next start goes on with it).
@@ -1727,14 +1996,17 @@ def watch_round(settings: dict, *, say=None, stop_check=None, net: "S.Net | None
     (``manhwa_run.wait_away``; «Продолжить» of «Загрузки» — ``manhwa_run.go_on`` — lets this round go on at once).
     None — a round the person asked for himself: it waits for nobody.  ``give_way()`` — a download of the person's
     waits in the queue (``manhwa_queue.waiting``): a round that waits for him to leave ends at once («gave_way» in
-    its result; not kept as checked — the duty begins it again), else his «Скачать» would wait until he has left."""
+    its result; not kept as checked — the duty begins it again), else his «Скачать» would wait until he has left.
+    ``force`` also checks followed titles whose final chapter list was reconciled."""
     say = say or (lambda _text: None)
     stop_check = stop_check or (lambda: False)
     closing = closing or _closing
     net = net or S.Net(stop_check)
-    titles = [(f, d) for f, d in followed(settings) if d.get("follow", True)]
+    following = [(f, d) for f, d in followed(settings) if d.get("follow", True)]
+    titles = [(f, d) for f, d in following if force or not _terminal_at(f, d)]
     if not titles:
-        say("Следить не за чем: тайтлов, скачанных программой, нет")
+        say("Все отслеживаемые тайтлы завершены" if following else
+            "Следить не за чем: тайтлов, скачанных программой, нет")
     R.let_go()                                        # (v5.44.163) a «Продолжить» of the round before is not this one's
     R.yield_to(give_way)
     try:
@@ -1776,18 +2048,52 @@ def _round(titles: list, settings: dict, say, stop_check, net: S.Net, here) -> t
             problems.append(f"{name}: {exc}")
             say(f"{name}: сайт не ответил — {exc}")
             continue
-        if Path(found.folder) != folder:              # the folder was renamed by hand: it stays where it is
+        if stop_check():
+            stopped = True
+            break
+        latest = read_source(folder)
+        if (_watch_identity(latest) != _watch_identity(data) or latest.get("url") != data.get("url")
+                or not latest.get("follow", True)):
+            continue
+        data = latest
+        if found.title.site == "remanga" and data.get("site") == "remanga":
+            if found.title.key != data.get("key"):
+                say(f"{name}: ReManga сменил адрес тайтла — {found.title.url}")
+                data.update(key=found.title.key, url=found.title.url)
+                data.pop(_TERMINAL_CHAPTERS, None)
+                write_source(folder, data)
+            if found.title.site_id:
+                data["remanga_title_id"] = found.title.site_id
+        if Path(found.folder) != folder or _finished_title(found.title):
+            # A renamed folder stays where it is, and a finished title needs actual chapter content.
             found.folder = str(folder)
-            found.have = owned_chapters(folder, found.title)
+            found.have = owned_chapters(folder, found.title, verify=_finished_title(found.title))
         skipped = {str(x) for x in data.get("skipped") or []}     # (v5.44.74) left unticked on the page: not taken
         new = [t for t in found.new() if t.id not in skipped]
         if not new:
             data["checked_at"] = int(_now())
             data["night_at"], data["night_got"] = data["checked_at"], []     # (v5.44.119) looked at: nothing new
+            old_waiting = data.get("waiting")
             data["waiting"] = [{"id": c.id, "label": c.label, "free_at": c.free_at} for c in found.waiting()]
             data["licensed"] = found.title.licensed
             data.update(found.helper_record)
+            _reconcile_terminal(folder, data, found, found.helpers_on, old_waiting)
+            if stop_check():
+                stopped = True
+                break
             write_source(folder, data)
+            continue
+        waits = not_given(data, found, new)
+        if waits and len(waits) == len(new):
+            # (v5.44.232) every new chapter is one no site of the title gave the program a few days ago (a site that
+            # withholds its pictures from programs, a chapter gone or paid now): not asked again night after night —
+            # until 5.44.231 a download began all the same, found nothing to ask and left «Новых глав нет — всё уже
+            # в папке» in «Загрузки» every morning
+            data["checked_at"] = int(_now())
+            data["night_at"], data["night_got"] = data["checked_at"], []
+            write_source(folder, data)
+            say(f"{name}: новых глав на сайте — {len(new)}, но сайты тайтла их программе не отдают; спрошу снова "
+                f"{day_of(min(waits.values()))}")
             continue
         say(f"{name}: новых глав — {len(new)}")
         result = download(found, chapters=[t.id for t in new] if skipped else None, follow=bool(data.get("follow", True)),

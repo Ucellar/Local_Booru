@@ -59,7 +59,8 @@ def _search_form(query: str) -> str:
 
 # (v5.44.60) «Скачать» — manhwa_get.py; (v5.44.75) it is «Скачать → Манхва» of the menu's «Скачать» (get_hub.py);
 # (v5.44.87) «Скачать → По ссылке» — one field for every kind (get_link.py)
-TABS = (("all", "Вся манхва", "/manhwa"), ("feed", "Лента", "/manhwa/feed"))     # (v5.44.83) «Лента» — the sites'
+TABS = (("all", "Вся манхва", "/manhwa"), ("feed", "Лента", "/manhwa/feed"),     # (v5.44.83) «Лента» — the sites'
+        ("list", "Мой список", "/manhwa/list"))        # (v5.44.232) the titles marked (webui/pages/mylist.py)
 # (v5.44.89) no «Скачать» here — the menu's «Скачать» alone (the owner, 6.11.2026)
 
 

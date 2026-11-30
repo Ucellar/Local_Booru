@@ -5,6 +5,7 @@ from core.parser.context import ParserContext
 from core.parser.sites.base import Site, SiteUnavailable
 from core.parser.sites.danbooru import DanbooruSite
 from core.parser.sites.e621 import E621Site
+from core.parser.sites.fapreactor import FapreactorSite, HOSTS as REACTOR_HOSTS
 from core.parser.sites.gelbooru import GelbooruSite
 from core.parser.sites.moebooru import MoebooruSite
 from core.parser.sites.rule34us import Rule34UsSite
@@ -36,6 +37,8 @@ _BY_DOMAIN = (
 def engine_class(cfg: dict, domain: str):
     kind = str(cfg.get("engine") or cfg.get("type") or cfg.get("kind") or "").strip().lower()
     host = clean_host(domain)
+    if host in REACTOR_HOSTS:
+        return FapreactorSite
     # rule34.us is stored as "moebooru" in old site tables; the domain wins.
     for marker, cls in _BY_DOMAIN:
         if marker == "rule34.us" and marker in host:

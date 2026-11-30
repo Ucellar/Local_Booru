@@ -499,6 +499,7 @@
     const alt = $("[data-tt-alt]");
     alt.textContent = (f.alt || []).join(" · ");
     alt.hidden = !alt.textContent;
+    if (LB.myList) LB.myList.ready(!!f.hentai);          // (v5.44.232) «Мой список»: the title is there — offered
 
     const holder = $("[data-tt-about]");
     holder.querySelectorAll(".tt-extra").forEach((node) => node.remove());
@@ -1344,6 +1345,7 @@
     const alt = $("[data-tt-alt]");
     alt.textContent = [g.full !== g.title ? g.full : "", g.japanese !== g.title ? g.japanese : ""].filter(Boolean).join(" · ");
     alt.hidden = !alt.textContent;
+    if (LB.myList) LB.myList.ready(true);                // (v5.44.232) «Мой список»
     const numbers = $("[data-tt-numbers]");
     numbers.textContent = "";
     if (rating) numbers.append(el("span", "tt-rate", "★ " + rating.toFixed(1).replace(".", ",")));

@@ -396,11 +396,51 @@
 
     "page-jump": (el) => jumpToPage(el.closest(".page-jump")),
 
+    // (v5.44.230) «Позже» of «Вышла новая версия» (core/release_check.py): the line goes until the next release
+    async "release-later"(el) {
+      try {
+        await postJson("/api/release/later", { release: el.dataset.release || "" });
+        const line = el.closest(".release-notice");
+        if (line) line.remove();
+      } catch (err) {
+        say(el, err.message, true);
+      }
+    },
+
+    // (v5.44.230) «Сохранённые поиски» of the gallery's side column (core/saved_searches.py)
+    async "search-save"(el) {
+      el.disabled = true;
+      try {
+        await postJson("/api/searches", { action: "save", tags: el.dataset.tags || "", section: el.dataset.section || "",
+                                          source: el.dataset.source || "", order: el.dataset.order || "" });
+        showAgain();
+      } catch (err) {
+        el.disabled = false;
+        say(el, err.message, true);
+      }
+    },
+    async "search-forget"(el) {
+      el.disabled = true;
+      try {
+        await postJson("/api/searches", { action: "remove", id: el.dataset.id || "" });
+        const row = el.closest("li");
+        const box = el.closest(".saved-box");
+        if (row) row.remove();
+        if (box && !box.querySelector("li")) showAgain();          // the last one: the box goes (or offers to keep)
+      } catch (err) {
+        el.disabled = false;
+        say(el, err.message, true);
+      }
+    },
+
     "nv-toggle": () => { if (nativeVideo) nativeVideo.toggle(); },
     "nv-resume": () => { if (nativeVideo) nativeVideo.resumeHere(); },
     "nv-restart": () => { if (nativeVideo) nativeVideo.restart(); },
 
     "nv-mute": () => { if (nativeVideo) nativeVideo.mute(); },
+    "nv-gear": () => { if (nativeVideo) nativeVideo.menu(); },
+    // (v5.44.228) the speed: a click — the next faster one (after the fastest — the slowest), Shift+click — slower
+    "nv-rate": (el, event) => { if (nativeVideo) nativeVideo.rateStep(event && event.shiftKey ? -1 : 1, true); },
 
     // ⛶: this same player over the whole screen (and back)
     async "nv-full"(el) {
@@ -617,7 +657,13 @@
   };
 
   document.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-action]");
+    let el = event.target.closest("[data-action]");
+    // (v5.44.237) on the whole screen drawn by the window (``nv-under``) the player's own picture is hidden
+    // (booru.css), and a hidden element takes no click: the click lands on its screen — it is a click on the picture
+    // all the same, pause / play (the owner: «на полном экране нельзя поставить на паузу кликнув на само видео»)
+    if (!el && event.target.matches && event.target.matches(".native-video.nv-under .nv-screen")) {
+      el = event.target.querySelector(".nv-frame");
+    }
     const menu = skinMenu();
     if (menu && !menu.contains(event.target)) openSkinMenu(false);
     if (!el || !actions[el.dataset.action]) return;
@@ -684,7 +730,9 @@
     const px = (v) => parseFloat(v) || 0;
     const across = px(box.paddingLeft) + px(box.paddingRight) + px(box.borderLeftWidth) + px(box.borderRightWidth);
     const bar = video ? img.closest(".native-video").querySelector(".nv-bar") : null;
-    const under = px(box.paddingBottom) + px(box.borderBottomWidth) + (bar ? bar.offsetHeight : 0);
+    // (v5.44.214) the bar over the picture (as Kodik's) takes no room under it; a failed player's bar — under it
+    const barUnder = bar && getComputedStyle(bar).position !== "absolute" ? bar.offsetHeight : 0;
+    const under = px(box.paddingBottom) + px(box.borderBottomWidth) + barUnder;
     let width = 0;
     const place = () => {
       // from the top of the stage's inside: a look that centres the picture in a tall stage gives it all of that
@@ -855,6 +903,156 @@
       resizing = setTimeout(() => fitPageCount(false), 450);
     });
   }
+
+  // ── (v5.44.227) the gallery shows what came by itself ──
+  // The owner: «обновление не в реальном времени» — what the parser found and what was downloaded appeared only
+  // after the page was opened again.  A page of the gallery carries the word of what it shows (data-live:
+  // webui/data.py ``page_mark`` — its tiles in their order and how many the search has) and of the base it was read
+  // from (data-live-base); every LIVE_EVERY it asks «the same?» (``/api/posts/live`` — the same base is answered
+  // without a question to it).  Another word — the page is read anew and its pictures, the count, the page numbers
+  // and the tags take the place of the old ones where they stand: no reload, the scroll stays.  Not while something
+  // is being chosen or typed, not under a pointer that moves over the pictures (a tile must not leave from under a
+  // click) and not on a page nobody sees — then as soon as it may.
+  const LIVE_EVERY = 8000;
+  const LIVE_CALM = 1500;             // the pointer rested this long over the pictures: they may change
+  const LIVE_PARTS = [".thumbs", ".result-count", ".paginator", ".tag-chips", ".tags-box", ".filter-line"];
+
+  // A tile that stays keeps its element and its loaded picture (a picture put in anew is hidden until it has come
+  // and fades in — every tile of the page would blink at every card that came); only what the page says of it is
+  // taken over: the address with the card's new place in the search, the badges, the line under it.  A tile is built
+  // by webui/pages/gallery.py ``_thumb`` — a part added to it there is added here.
+  function patchTile(el, now) {
+    for (const name of ["untagged", "is-video", "is-set"]) el.classList.toggle(name, now.classList.contains(name));
+    el.style.setProperty("--ar", now.style.getPropertyValue("--ar"));
+    for (const name of ["data-set", "data-files"]) {
+      const value = now.getAttribute(name);
+      if (value === null) el.removeAttribute(name);
+      else if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+    }
+    const link = el.querySelector(".thumb-link");
+    const link2 = now.querySelector(".thumb-link");
+    if (!link || !link2) { el.innerHTML = now.innerHTML; return; }
+    for (const name of ["href", "title"]) {
+      if (link.getAttribute(name) !== link2.getAttribute(name)) link.setAttribute(name, link2.getAttribute(name) || "");
+    }
+    const img = link.querySelector("img");
+    const img2 = link2.querySelector("img");
+    if (img && img2 && img.getAttribute("src") !== img2.getAttribute("src")) {
+      img.classList.remove("lb-in", "lb-now");                 // another file: shown when it has come
+      img.setAttribute("src", img2.getAttribute("src"));
+    }
+    for (const part of [".thumb-caption", ".badges"]) {
+      const a = link.querySelector(part);
+      const b = link2.querySelector(part);
+      if (a && b && a.innerHTML !== b.innerHTML) a.innerHTML = b.innerHTML;
+    }
+    const info = el.querySelector(".thumb-info");
+    const info2 = now.querySelector(".thumb-info");
+    if (info && info2 && info.innerHTML !== info2.innerHTML) info.innerHTML = info2.innerHTML;
+  }
+
+  // The tiles of the page as ``fresh`` has them: the ones that stay — where they stand now, the ones that came put
+  // in, the ones that left taken out.
+  function mergeTiles(grid, fresh) {
+    const have = new Map();
+    for (const el of Array.from(grid.children)) {
+      const id = el.dataset ? el.dataset.id : "";
+      if (id && !have.has(id)) have.set(id, el); else el.remove();
+    }
+    let cursor = grid.firstElementChild;            // the tile standing where the next one goes
+    for (const now of Array.from(fresh.children)) {
+      const id = now.dataset ? now.dataset.id : "";
+      let el = id ? have.get(id) : null;
+      if (el) {
+        have.delete(id);
+        patchTile(el, now);
+      } else {
+        el = document.importNode(now, true);
+      }
+      if (el === cursor) cursor = cursor.nextElementSibling;
+      else grid.insertBefore(el, cursor);
+    }
+    for (const el of have.values()) el.remove();
+  }
+
+  function liveGallery() {
+    const body = document.body;
+    if (body.dataset.live === undefined || !document.querySelector(".result-bar, .thumbs, .empty")) return;
+    if (new URLSearchParams(location.search).has("add_to")) return;   // cards being chosen for a сборка: as it is
+    let timer = 0;
+    let asking = false;
+    let stale = false;                // the page shows what the base no longer says
+    let movedAt = 0;                  // the pointer moved over the pictures
+    document.addEventListener("pointermove", (event) => {
+      if (event.target.closest && event.target.closest(".thumbs")) movedAt = Date.now();
+    }, { passive: true });
+
+    // a task of the page going («В корзину…», «Вернуть всё»: their «Остановить» is shown): it shows the page anew itself
+    const BUSY = '[data-action="trash-move-stop"]:not([hidden]), [data-action="trash-restore-stop"]:not([hidden])';
+    const calm = () => !document.hidden && !root.classList.contains("selecting") && !typing(document.activeElement)
+      && Date.now() - movedAt >= LIVE_CALM && !document.querySelector(BUSY);
+
+    const later = (ms) => { clearTimeout(timer); timer = setTimeout(tick, ms); };
+
+    function put(fresh) {
+      const mine = (selector) => document.querySelector("main " + selector) || document.querySelector(selector);
+      const theirs = (selector) => fresh.querySelector("main " + selector) || fresh.querySelector(selector);
+      // a part that is there on one side only (the first pictures of an empty search, a second page of numbers):
+      // the whole page anew
+      if (LIVE_PARTS.some((selector) => !!mine(selector) !== !!theirs(selector))) return false;
+      for (const selector of LIVE_PARTS) {
+        const old = mine(selector);
+        const now = theirs(selector);
+        if (!old || !now) continue;
+        if (selector === ".thumbs") mergeTiles(old, now);
+        else if (old.innerHTML !== now.innerHTML) old.innerHTML = now.innerHTML;
+      }
+      for (const key of ["live", "liveBase", "total", "page", "perPage"]) {
+        if (fresh.body.dataset[key] !== undefined) body.dataset[key] = fresh.body.dataset[key];
+      }
+      stretchLastRow();
+      document.dispatchEvent(new CustomEvent("lb-gallery-live"));
+      return true;
+    }
+
+    async function refresh() {
+      const reply = await fetch(location.href, { credentials: "same-origin", cache: "no-store" });
+      if (!reply.ok || reply.redirected) { showAgain(); return; }       // another page now (the last one went away)
+      const fresh = new DOMParser().parseFromString(await reply.text(), "text/html");
+      if (!calm()) return;                                              // chosen or typed meanwhile: the next time
+      if (fresh.body.dataset.live === undefined || !put(fresh)) { showAgain(); return; }
+      stale = false;
+    }
+
+    async function tick() {
+      clearTimeout(timer);
+      if (document.hidden || asking) return;
+      asking = true;
+      try {
+        if (!stale) {
+          const query = new URLSearchParams(location.search);
+          query.set("base", body.dataset.liveBase || "");
+          const reply = await fetch("/api/posts/live?" + query.toString(),
+                                    { credentials: "same-origin", cache: "no-store" });
+          const said = reply.ok ? await reply.json() : null;
+          if (said && said.ok && !said.same) {
+            if (said.mark && said.mark !== body.dataset.live) stale = true;
+            else if (said.base) body.dataset.liveBase = said.base;
+          }
+        }
+        if (stale && calm()) await refresh();
+      } catch (_) {
+        /* the program is busy or closing: the next time */
+      } finally {
+        asking = false;
+        later(stale ? 700 : LIVE_EVERY);      // waiting for a calm moment — looked at often, asked of nobody
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) later(300); });
+    later(LIVE_EVERY);
+  }
+  liveGallery();
 
   // ── lists of covers paged by whole rows (manga, the series and long videos of «Видео») ──
   // About the list's usual number on a page (data-rows: 25 as on nhentai), as many whole rows of the columns this
@@ -1342,12 +1540,122 @@
     const restartButton = box.querySelector(".nv-restart");
     const bigButton = box.querySelector(".nv-big");
     const fullButton = box.querySelector(".nv-full");
+    const gear = box.querySelector(".nv-gear");
+    const osdBox = box.querySelector(".nv-osd");
     const poster = frame.getAttribute("src");
+    // (v5.44.214) ⚙: the voice-overs and subtitles in a menu over the bar (as Kodik's), closed by a click elsewhere,
+    // Esc, or the bar hiding
+    let osdTimer = 0;
+    function setMenu(open) {
+      if (!gear || !tracksRow) return;
+      const on = !!open && !tracksRow.hidden;
+      box.classList.toggle("nv-menu", on);
+      gear.setAttribute("aria-expanded", on ? "true" : "false");
+    }
+    function osd(text) {                          // a word over the picture for a moment (the volume, a jump)
+      if (!osdBox) return;
+      osdBox.textContent = text;
+      osdBox.hidden = false;
+      clearTimeout(osdTimer);
+      osdTimer = setTimeout(() => { osdBox.hidden = true; }, 900);
+    }
+    document.addEventListener("pointerdown", (event) => {
+      if (box.classList.contains("nv-menu") && !event.target.closest(".nv-tracks, .nv-gear")) setMenu(false);
+    }, true);
     let token = "";
     let state = {};
     let seeking = false;
     let starting = null;
     let timer = 0;
+    // ── jumps (v5.44.224).  A jump is counted from the place the play is at NOW: the place asked for last while the
+    // program is not there yet (``aim``), else the place it told last plus the time since — not the place of the last
+    // poll, 0.3 s old and older: two quick presses of → were both counted from it (one jump for two), and a held key
+    // jumped to nearly the same place again and again, each time a little back (owner, 28.11.2026: «сначала
+    // показывает на пару кадров назад а потом перематывает … зажатием пиздец»).  One request at a time, never more
+    // often than ``JUMP_EVERY`` — the newest place is the one sent last, so two jumps cannot arrive the other way round.
+    const JUMP_EVERY = 110;                      // ms between two jumps sent (the program makes one in about that)
+    const AIM_NEAR = 1.5;                        // seconds the program's place may be off the one asked for: it is there
+    const AIM_WAIT = 4000;                       // ms a place asked for is believed without the program getting there
+    let aim = null;                              // {at: seconds, when: performance.now()}
+    let jumpBusy = false, jumpNext = null, jumpSent = 0, jumpTimer = 0;
+    let osdJump = 0, osdJumpAt = 0;              // «+ 15 с»: presses one after another add up in the word shown
+    const speed = () => Number(state.rate) || 1;   // (v5.44.228) a second of the clock is this many of the video
+    function aimedAt() {                         // where the play asked to jump is by now
+      return aim.at + (state.playing ? Math.max(0, performance.now() - aim.when) / 1000 * speed() : 0);
+    }
+    function nowAt() {                           // the place of the play this very moment, seconds
+      if (aim) return aimedAt();
+      const told = Number(state.position) || 0;
+      if (!state.playing) return told;
+      const toldAt = Number(state.position_at) || 0;
+      const age = toldAt > 0 ? Date.now() / 1000 - toldAt : 0;
+      return told + Math.max(0, Math.min(age, 2)) * speed();
+    }
+    // ── (v5.44.228) the speed of the play: 0.5 … 2 (the owner chose it from the list of ideas, 29.11.2026).  The
+    // button of the bar shows it; an episode's speed is remembered for the next episodes (this browser), a card's
+    // video always begins at its own speed.
+    const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+    const RATE_KEY = "lb-video-rate";
+    const rateButton = box.querySelector(".nv-rate");
+    const keepsRate = () => box.dataset.episode !== undefined || box.dataset.stream !== undefined;
+    const rateWord = (rate) => String(Math.round(rate * 100) / 100).replace(".", ",") + "×";
+    function keptRate() {
+      if (!keepsRate()) return 1;
+      let kept = 1;
+      try { kept = Number(localStorage.getItem(RATE_KEY)) || 1; } catch (_) { kept = 1; }
+      return RATES.includes(kept) ? kept : 1;
+    }
+    function showRate() {
+      if (!rateButton) return;
+      const rate = token ? speed() : keptRate();
+      rateButton.textContent = rateWord(rate);
+      rateButton.classList.toggle("on", Math.abs(rate - 1) > 0.001);
+    }
+    function setRate(rate) {
+      if (keepsRate()) {
+        try { localStorage.setItem(RATE_KEY, String(rate)); } catch (_) { /* this play only */ }
+      }
+      osd(rateWord(rate));
+      if (!token) { showRate(); return; }       // not playing yet: the play begins at it (an episode)
+      if (aim) aim = { at: aimedAt(), when: performance.now() };   // the jump goes on from where it is, at the new speed
+      state.rate = rate;
+      showRate();
+      command("rate", { value: rate });
+    }
+    function rateStep(step, round) {
+      const now = token ? speed() : keptRate();
+      let at = RATES.findIndex((r) => Math.abs(r - now) < 0.001);
+      if (at < 0) at = RATES.indexOf(1);
+      at += step;
+      if (round && at >= RATES.length) at = 0;
+      setRate(RATES[Math.max(0, Math.min(RATES.length - 1, at))]);
+    }
+    showRate();
+    function sendJump() {
+      if (jumpBusy || jumpNext === null) return;
+      const wait = JUMP_EVERY - (performance.now() - jumpSent);
+      clearTimeout(jumpTimer);
+      if (wait > 0) {
+        jumpTimer = setTimeout(sendJump, wait);
+        return;
+      }
+      const value = jumpNext;
+      jumpNext = null;
+      jumpBusy = true;
+      jumpSent = performance.now();
+      command("seek", { value }).finally(() => { jumpBusy = false; sendJump(); });
+    }
+    function jumpTo(seconds) {
+      const to = Math.max(0, Number(seconds) || 0);
+      aim = { at: to, when: performance.now() };
+      jumpNext = to;
+      const duration = Number(state.duration) || 0;
+      if (!seeking) {                            // the bar and the time are there at once, not at the next poll
+        time.textContent = clock(to) + " / " + clock(duration);
+        if (duration > 0) seek.value = String(Math.round(1000 * Math.min(to, duration) / duration));
+      }
+      sendJump();
+    }
     // the furthest place reached (what was watched before, then this play): «Продолжить просмотр» when well before it
     let furthest = Math.max(Number(box.dataset.resume) || 0, Number(box.dataset.from) || 0);
     let resumeUsed = false;
@@ -1374,6 +1682,9 @@
     function ended() {
       token = "";
       clearTimeout(timer);
+      clearTimeout(jumpTimer);
+      aim = null;                                // a jump of the play that is over is not the next play's
+      jumpNext = null;
       box.classList.remove("started", "playing");
       frame.src = poster;
       play.textContent = "▶";
@@ -1401,7 +1712,7 @@
     function restart() {
       box.dataset.from = "0";
       showSaved();
-      if (token) command("seek", { value: 0 });
+      if (token) jumpTo(0);
       else start();
     }
     function start() {
@@ -1422,9 +1733,16 @@
           const reply = await appRequest("video", Object.assign(what, place()));
           token = reply.token || "";
           if (!token) throw new Error("видео не запустилось");
+          aim = null;
           frame.src = "/video/live/" + token;
           box.classList.add("started");
           poll();
+          const kept = keptRate();               // (v5.44.228) an episode: at the speed chosen for the one before
+          if (Math.abs(kept - 1) > 0.001) {
+            state.rate = kept;
+            appRequest("video", { cmd: "rate", token, value: kept }).catch(() => {});
+          }
+          showRate();
         } catch (err) {
           showProblem(err.message);
         } finally {
@@ -1464,8 +1782,14 @@
       if (state.ended) box.dataset.from = "0";
       play.setAttribute("aria-label", playing ? "Пауза" : "Пуск");   // its icon: .native-video.playing (booru.css)
       box.classList.toggle("playing", playing);
+      showRate();
       const duration = Number(state.duration) || 0;
-      const position = Number(state.position) || 0;
+      let position = Number(state.position) || 0;
+      if (aim) {                                 // a jump asked for: the program is there — or its place by now
+        const expected = aimedAt();
+        if (Math.abs(position - expected) <= AIM_NEAR || performance.now() - aim.when > AIM_WAIT) aim = null;
+        else position = duration > 0 ? Math.min(expected, duration) : expected;
+      }
       if (!seeking) {
         time.textContent = clock(position) + " / " + clock(duration);
         if (duration > 0) seek.value = String(Math.round(1000 * position / duration));
@@ -1505,7 +1829,7 @@
       if (!token || !(furthest > 0)) return;
       resumeUsed = true;
       if (resumeButton) resumeButton.hidden = true;
-      command("seek", { value: furthest });
+      jumpTo(furthest);
     }
 
     // what the full-size player takes over: the moment, playing or paused, the voice-over and subtitles chosen here
@@ -1569,6 +1893,11 @@
       subsMenu.closest(".nv-track").hidden = !subs.length;
       tracksRow.querySelector(".nv-track-note").textContent = state.subtitle_error || "";
       tracksRow.hidden = (audio.length < 2 || outside) && !subs.length && !state.subtitle_error;
+      if (gear) {
+        gear.hidden = tracksRow.hidden;
+        if (tracksRow.hidden) setMenu(false);
+        else if (state.subtitle_error && !box.classList.contains("nv-menu")) setMenu(true);   // its word is seen
+      }
     }
     function choose(cmd, value, track) {
       chosenAt = Date.now();
@@ -1608,16 +1937,92 @@
     seek.addEventListener("change", () => {
       const duration = Number(state.duration) || 0;
       seeking = false;
-      if (duration > 0) command("seek", { value: duration * seek.value / 1000 });
+      if (duration > 0) jumpTo(duration * seek.value / 1000);
+    });
+    // (v5.44.214) the time under the mouse on the seek line, as Kodik's (booru.css .nv-seek-tip)
+    const seekBar = box.querySelector(".nv-bar");
+    const seekTip = document.createElement("span");
+    seekTip.className = "nv-seek-tip";
+    seekTip.hidden = true;
+    seekTip.setAttribute("aria-hidden", "true");
+    // (v5.44.230) over the time — the frame of that place (an episode of the folder: ``/videos/frame/<id>?peek=N``,
+    // one of PEEKS places of the episode, made when first asked and kept); asked when the mouse has rested PEEK_REST
+    // on a place, not for every point it passes; a frame still being made is asked again
+    const PEEKS = 60, PEEK_REST = 140, PEEK_AGAIN = 1500, PEEK_TRIES = 5;
+    const seekPic = document.createElement("img");
+    seekPic.className = "nv-seek-pic";
+    seekPic.alt = "";
+    seekPic.hidden = true;
+    const seekTime = document.createElement("span");
+    seekTip.append(seekPic, seekTime);
+    seekBar.append(seekTip);
+    let peekAt = -1, peekShown = -1, peekTimer = 0, peekTries = 0;
+    const peekOf = () => (box.dataset.episode && box.dataset.stream === undefined ? box.dataset.episode : "");
+    function askPeek() {
+      const id = peekOf();
+      if (!id || peekAt < 0 || seekTip.hidden) return;
+      const wanted = peekAt;
+      const probe = new Image();
+      probe.onload = () => {
+        if (wanted !== peekAt || seekTip.hidden) return;
+        seekPic.src = probe.src;
+        seekPic.hidden = false;
+        peekShown = wanted;
+      };
+      probe.onerror = () => {                     // still being made («503, ask again»), or no picture there
+        if (wanted !== peekAt || seekTip.hidden || ++peekTries >= PEEK_TRIES) return;
+        clearTimeout(peekTimer);
+        peekTimer = setTimeout(askPeek, PEEK_AGAIN);
+      };
+      probe.src = "/videos/frame/" + encodeURIComponent(id) + "?peek=" + wanted + (peekTries ? "&again=" + peekTries : "");
+    }
+    seek.addEventListener("pointermove", (event) => {
+      const duration = Number(state.duration) || Number(box.dataset.length) || 0;
+      if (!(duration > 0)) { seekTip.hidden = true; return; }
+      const line = seek.getBoundingClientRect();
+      const bar = seekBar.getBoundingClientRect();
+      const share = Math.min(1, Math.max(0, (event.clientX - line.left) / Math.max(1, line.width)));
+      seekTime.textContent = clock(duration * share);
+      const half = seekPic.hidden ? 28 : 124;
+      seekTip.style.left = Math.min(bar.width - half, Math.max(half, event.clientX - bar.left)) + "px";
+      seekTip.style.bottom = Math.round(bar.bottom - line.top + 6) + "px";
+      seekTip.hidden = false;
+      if (peekOf()) {
+        const place = Math.min(PEEKS - 1, Math.max(0, Math.round(share * (PEEKS + 1)) - 1));
+        if (place !== peekAt) {
+          peekAt = place;
+          peekTries = 0;
+          if (place !== peekShown) seekPic.hidden = true;      // never the frame of another place under this time
+          clearTimeout(peekTimer);
+          peekTimer = setTimeout(askPeek, PEEK_REST);
+        }
+      }
+    });
+    seek.addEventListener("pointerleave", () => {
+      seekTip.hidden = true;
+      clearTimeout(peekTimer);
+      peekAt = -1;
     });
     let volumeTimer = 0;
     let volumeSet = 0;                           // when the slider was moved: the state does not move it back meanwhile
+    let volumeWaits = null;                      // the volume about to be sent (it also turns «без звука» off)
     volume.addEventListener("input", () => {
       const value = Number(volume.value);
       volumeSet = Date.now();
       clearTimeout(volumeTimer);
-      volumeTimer = setTimeout(() => command("volume", { value }), 60);
+      volumeWaits = value;
+      volumeTimer = setTimeout(() => { volumeWaits = null; command("volume", { value }); }, 60);
     });
+    // (v5.44.214) M right after ↑ ↓: the volume goes first, then the sound off — not the other way round (the late
+    // volume turned the sound back on)
+    function sendVolume() {
+      if (volumeWaits === null) return false;
+      clearTimeout(volumeTimer);
+      const value = volumeWaits;
+      volumeWaits = null;
+      command("volume", { value });
+      return true;
+    }
     let sizing = 0;
     window.addEventListener("resize", () => {
       clearTimeout(sizing);
@@ -1643,12 +2048,40 @@
     // the player over itself (.nv-fullscreen); the bar hides while it plays and the mouse rests ──
     let fullOn = false;
     let idleTimer = 0;
+    // (v5.44.224) on the whole screen the window draws the picture itself, under the page (ui/video_under.py: its
+    // frames never go through the window's browser): the page is transparent over it — everything but this player
+    // hidden, the player's own picture too (booru.css ``lb-video-under``); the window says when (``under``).
+    // The whole screen is let go only when the window has given the picture back (``under(false)``): until then the
+    // page's own picture is up to a second old — shown at once, it flashed a place already left.
+    const UNDER_WAIT = 700;                       // … or by itself, if the window does not say
+    const RESIZE_WAIT = 400;                      // the window going full screen: its new size comes by then …
+    const RESIZE_SETTLES = 60;                    // … and is the last one when no other comes for this long
+    let underOn = false;
+    let fullShown = false;
+    let holdTimer = 0;
+    function showFull() {
+      clearTimeout(holdTimer);
+      if (!fullOn && underOn) {                   // left, the picture still the window's: as it is, for a moment
+        holdTimer = setTimeout(() => { underOn = false; showFull(); }, UNDER_WAIT);
+        return;
+      }
+      box.classList.toggle("nv-fullscreen", fullOn);
+      document.documentElement.classList.toggle("lb-video-full", fullOn);
+      box.classList.toggle("nv-under", fullOn && underOn);
+      document.documentElement.classList.toggle("lb-video-under", fullOn && underOn);
+      if (fullShown === fullOn) return;
+      fullShown = fullOn;
+      // its frames come at the size they are shown at: the new size once the page has laid it out
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (!fullShown) fitPicture();
+        if (token) command("size", place());
+      }));
+    }
     function setFull(on, quiet) {
       on = !!on;
       if (on === fullOn) return;
       fullOn = on;
-      box.classList.toggle("nv-fullscreen", on);
-      document.documentElement.classList.toggle("lb-video-full", on);
+      showFull();
       try {                                      // the next episode (or the same page again) goes on full screen
         if (on) sessionStorage.setItem(FULL_KEY, "1"); else sessionStorage.removeItem(FULL_KEY);
       } catch (_) {
@@ -1662,27 +2095,48 @@
         fullButton.setAttribute("aria-label", on ? "Выйти из полноэкранного режима" : "Во весь экран");
         fullButton.setAttribute("aria-pressed", on ? "true" : "false");
       }
-      if (inApp && !quiet) appRequest("video-screen", { on }).catch(() => {});
+      // ``own``: the player is the program's — the window may draw its picture itself
+      if (inApp && !quiet) appRequest("video-screen", { on, own: true }).catch(() => {});
+      if (on && !quiet) afterResize(drawn);
       wake();
-      // its frames come at the size they are shown at: the new size once the page has laid it out
-      requestAnimationFrame(() => requestAnimationFrame(() => {
-        if (!on) fitPicture();
-        if (token) command("size", place());
-      }));
+    }
+    // The window keeps the video over the page while they change (ui/video_under.py): the page says when it has
+    // drawn itself anew — over the whole screen (once the window has its new size: ``afterResize``), or back in the
+    // page with its own picture (``under(false)``)
+    function drawn() {
+      if (!inApp) return;
+      requestAnimationFrame(() => requestAnimationFrame(() => { appRequest("video-under", {}).catch(() => {}); }));
+    }
+    function afterResize(then) {
+      let timer = 0;
+      const done = () => { clearTimeout(timer); window.removeEventListener("resize", sized); then(); };
+      const sized = () => { clearTimeout(timer); timer = setTimeout(done, RESIZE_SETTLES); };
+      window.addEventListener("resize", sized);
+      timer = setTimeout(done, RESIZE_WAIT);      // (the window was full screen already: no new size comes)
     }
     function wake() {
       box.classList.remove("nv-idle");
       clearTimeout(idleTimer);
-      if (!fullOn || !state.playing) return;
+      if (!state.playing) return;
       idleTimer = setTimeout(function rest() {
-        if (!fullOn || !state.playing) return;
-        if (box.querySelector(".nv-bar:hover, .nv-tracks:hover, .nv-resume:hover")) {
+        if (!state.playing) return;
+        if (document.querySelector(".sv-sheet-wrap, .sv-pop, [data-sv-get]") || box.querySelector(".nv-bar:hover, .nv-tracks:hover, .nv-resume:hover, .nv-bar :focus-visible, .nv-tracks :focus-visible")) {
           idleTimer = setTimeout(rest, 1500);     // the mouse is on the buttons: they stay
           return;
         }
+        if (box.matches(".nv-menu") && box.querySelector(".nv-tracks:focus-within")) {
+          idleTimer = setTimeout(rest, 1500);     // a menu being chosen in: it stays
+          return;
+        }
+        setMenu(false);
         box.classList.add("nv-idle");
       }, 2600);
     }
+    box.tabIndex = 0;
+    frame.addEventListener("pointerdown", () => box.focus({ preventScroll: true }));
+    box.addEventListener("focusin", wake);
+    document.addEventListener("sv-chooser-change", wake);
+    box.addEventListener("keydown", wake);
     box.addEventListener("mousemove", wake);
     box.addEventListener("mousedown", wake);
     box.querySelector(".nv-screen").addEventListener("dblclick", (event) => {
@@ -1703,6 +2157,18 @@
     }
     if (frame.complete) fitPicture(); else frame.addEventListener("load", fitPicture, { once: true });
     showSaved();
+    // (v5.44.227) a page the program opened again at its start («Открывать там, где закрыли» — ``still=1`` in the
+    // address, core/window_place.py): its video waits for ▶, a program just started does not begin to sound
+    let still = false;
+    try {
+      const here = new URL(location.href);
+      if (here.searchParams.get("still") === "1") {
+        still = true;
+        here.searchParams.delete("still");                     // a reload of the page, a link kept: as any other
+        history.replaceState(history.state, "", here.pathname + here.search + here.hash);
+      }
+    } catch (_) { /* the address stays as it is */ }
+    if (still) box.dataset.autoplay = "0";
     if (inApp && carriedFull && box.dataset.full !== "1" && box.dataset.autoplay !== "0") setFull(true);
     // a card's video plays at once, as the old window's did; an episode — when asked (its button, the next one);
     // the next episode after one played full size — full size again
@@ -1718,17 +2184,49 @@
     else if (!inApp) showProblem("Это видео браузер показать не может.");
     return {
       toggle: () => command("toggle"),
-      mute: () => command("mute", { value: !state.muted }),
-      seekBy: (seconds) => command("seek", { value: Math.max(0, (Number(state.position) || 0) + seconds) }),
-      seekTo: (seconds) => command("seek", { value: Math.max(0, Number(seconds) || 0) }),
+      mute: () => command("mute", { value: sendVolume() ? true : !state.muted }),
+      volumeBy: (amount) => {
+        wake();
+        volume.value = String(Math.max(0, Math.min(100, Number(volume.value) + amount)));
+        volume.dispatchEvent(new Event("input"));
+        if (state.muted) command("mute", { value: false });
+        osd("Громкость " + volume.value + "%");
+      },
+      seekBy: (seconds) => {
+        // presses one after another (a held key) add up — in the place and in the word over the picture
+        const now = performance.now();
+        osdJump = now - osdJumpAt < 900 && (osdJump < 0) === (seconds < 0) ? osdJump + seconds : seconds;
+        osdJumpAt = now;
+        osd((osdJump < 0 ? "− " : "+ ") + Math.abs(osdJump) + " с");
+        const duration = Number(state.duration) || 0;
+        let to = Math.max(0, nowAt() + seconds);
+        if (duration > 1) to = Math.min(to, duration - 1);   // a held → stops a second before the end, not past it
+        jumpTo(to);
+      },
+      menu: (open) => { setMenu(open === undefined ? !box.classList.contains("nv-menu") : open); wake(); },
+      rateStep: (step, round) => { rateStep(step, round); wake(); },      // (v5.44.228) the speed of the play
+      rate: () => (token ? speed() : keptRate()),
+      closeMenu: () => { const was = box.classList.contains("nv-menu"); setMenu(false); return was; },
+      // (v5.44.214) the keys of a player (as Kodik's) go to this one: the mouse over it, it in focus, the whole screen
+      here: (target) => fullOn || box.matches(":hover") || !!(target && target.closest && target.closest(".native-video")),
+      seekTo: (seconds) => jumpTo(seconds),
       audioTracks: () => (token && Array.isArray(state.audio_tracks) ? state.audio_tracks.slice() : []),
       chooseAudio: (n) => choose("audio", n, (state.audio_tracks || [])[n]),
       stop: stopHere,
       inPlayer: full,
       fullscreen: (on) => setFull(on === undefined ? !fullOn : on),
       isFull: () => fullOn,
+      isPlaying: () => !!state.playing,
       // the window left full screen by itself (Esc, F11): the player is back in the page
       screen: (on) => setFull(on, true),
+      // the window draws the picture of the whole screen itself (true) or gave it back to the page (false: it keeps
+      // its own over the page until the page has drawn itself with the page's — ``drawn``)
+      under: (on) => {
+        underOn = !!on;
+        showFull();
+        if (!on) drawn();
+      },
+      isUnder: () => underOn && fullOn,
       start,
       restart,
       resumeHere,
@@ -1750,18 +2248,46 @@
     appRequest("video-screen", { on: false }).catch(() => {});   // no player to go on with: the usual window
   }
 
+  // the arrows belong to what has the focus: a field, a list, a slider (not the player's), a menu
+  function arrowsOwn(target) {
+    if (!target || !target.closest) return false;
+    if (target.closest(".native-video")) return false;
+    return !!target.closest("input, select, textarea, [contenteditable], [role=listbox], [role=menu], [role=slider], [role=tablist]");
+  }
+
   document.addEventListener("keydown", (event) => {
     if (!nativeVideo || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-    if (typing(event.target)) return;
+    if (typing(event.target) || document.querySelector(".sv-sheet-wrap, .sv-pop, [data-sv-get]")) return;
     if (event.code === "Space" && !(event.target.closest && event.target.closest("button, a"))) {
       event.preventDefault();
       nativeVideo.toggle();
+    } else if ((event.code === "ArrowUp" || event.code === "ArrowDown") &&
+               (nativeVideo.here(event.target) || (nativeVideo.isPlaying() && (event.target === document.body ||
+                (event.target.closest?.(".sv") && !arrowsOwn(event.target)))))) {
+      // (v5.44.214) as Kodik's: the mouse over the player — or it plays and the focus is not in a list or a field
+      // of the page of a series (a tile of an episode clicked before: the arrows scrolled the page instead of the
+      // volume); a post page keeps ↑ ↓ of its buttons for the page
+      event.preventDefault();
+      nativeVideo.volumeBy(event.code === "ArrowUp" ? 5 : -5);
+    } else if ((event.code === "ArrowLeft" || event.code === "ArrowRight") && !event.shiftKey &&
+               nativeVideo.here(event.target)) {
+      event.preventDefault();                   // in the player ← → jump 5 s (as Kodik's); elsewhere — the episodes
+      event.stopImmediatePropagation();
+      nativeVideo.seekBy(event.code === "ArrowLeft" ? -5 : 5);
+    } else if (event.code === "KeyM" || event.code === "KeyE") {
+      event.preventDefault();
+      nativeVideo.mute();
+    } else if (event.shiftKey && (event.code === "Period" || event.code === "Comma")) {
+      event.preventDefault();                   // (v5.44.228) > faster, < slower — the keys, whatever the layout
+      nativeVideo.rateStep(event.code === "Period" ? 1 : -1);
     } else if (event.code === "KeyJ" || event.code === "KeyL") {
       event.preventDefault();
       nativeVideo.seekBy(event.code === "KeyJ" ? -5 : 5);
     } else if (event.code === "KeyF" && fullByF()) {
       event.preventDefault();                   // (a post page keeps F for «Избранное» — its ⛶ and a double click)
       nativeVideo.fullscreen();
+    } else if (event.code === "Escape" && nativeVideo.closeMenu()) {
+      event.preventDefault();                   // Esc closes ⚙ first
     } else if (event.code === "Escape" && nativeVideo.isFull()) {
       event.preventDefault();                   // (the window's Esc usually comes first: ui/web_gallery_page.py)
       nativeVideo.fullscreen(false);
@@ -1912,6 +2438,12 @@
     zoom_out: () => setZoom(currentZoom() / 1.25),
     zoom_reset: () => setZoom(0),
     notes: () => { const b = document.querySelector('[data-action="notes"]'); if (b) b.click(); },
+    // (v5.44.227) «Случайная»: of the search the card belongs to (its nav), else of the list's (the result bar, the tabs)
+    random: () => {
+      const a = document.querySelector(".nav-random") || document.querySelector(".random-link")
+        || document.querySelector(".sections-random");
+      if (a) location.href = a.href;
+    },
   };
 
   if (Object.keys(hotkeys).length) {
@@ -2071,6 +2603,35 @@
       held.addEventListener("ended", () => seen(held.duration, held.duration, false, true));
     }
     window.addEventListener("pagehide", () => { if (!over) send(false, true); });
+  })();
+
+  // (v5.44.211) A frame of an episode (a poster, a tile, a cover from a frame) still being made: the program answers
+  // «ask again in 2 s» (videos.py ``_frame_or_wait``) — a grey square meanwhile, the same address asked again
+  // (``try``), at most six times: the sixth answer is the frame or «нет кадра».  Slides ask their own (videos.js).
+  (() => {
+    const WAIT = "data:image/svg+xml," + encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="9" viewBox="0 0 16 9">' +
+      '<rect width="16" height="9" fill="#8884"/></svg>');
+    const DELAYS = [2000, 2500, 3500, 5000, 8000, 13000];
+    const tries = new WeakMap();
+    const ours = (url) => (url.pathname.startsWith("/videos/frame/") && !url.searchParams.has("n")) ||
+                          url.pathname.startsWith("/videos/cover/");
+    document.addEventListener("error", (event) => {
+      const img = event.target;
+      if (!(img instanceof HTMLImageElement) || !img.src || img.src.startsWith("data:")) return;
+      let url;
+      try { url = new URL(img.src, location.href); } catch (err) { return; }
+      if (url.origin !== location.origin || !ours(url)) return;
+      const done = Number(url.searchParams.get("try")) || 0;
+      if (done >= DELAYS.length) return;
+      url.searchParams.set("try", String(done + 1));
+      const next = url.pathname + url.search;
+      tries.set(img, next);
+      img.src = WAIT;
+      setTimeout(() => {
+        if (img.isConnected && tries.get(img) === next && img.getAttribute("src") === WAIT) img.src = next;
+      }, DELAYS[done]);
+    }, true);
   })();
 
   // tools.js (the parser page, many cards at once) adds its buttons to the same dispatcher.

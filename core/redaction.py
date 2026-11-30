@@ -16,7 +16,7 @@ from typing import Any
 _SECRET_KEYS = (
     "api_key", "apikey", "api-key", "access_token", "refresh_token", "token",
     "authorization", "auth", "password", "passwd", "pass", "login", "user_id",
-    "username", "cookie", "secret", "session_key",
+    "username", "cookie", "secret", "session_key", "booru_vless_profile", "booru_vless_profile_2", "booru_vless_profile_3",
 )
 # Cookie and form names of sites that are secrets too, but only as whole names in text
 # (as dict keys, ``is_secret_key`` already catches «pass_hash» by «pass»).
@@ -38,6 +38,13 @@ _QUOTED_RE = re.compile(
 _AUTH_PAIR_RE = re.compile(r"(?i)(?P<prefix>(?<![A-Za-z0-9_])auth\s*=\s*)\([^)]*\)")
 # A login and a password inside an address: https://bob:key@host/…
 _URL_USERINFO_RE = re.compile(r"(?i)(?P<prefix>\b[a-z][a-z0-9+.\-]*://)[^/\s:@]+:[^/\s@]*@")
+# Errors from requests may show only the path ("with url: /?expires=...").
+# A signed media query can contain both an access signature and the viewer's IP.
+_SIGNED_QUERY = re.compile(
+    r"""(?i)\?(?:[^&\s#"'<>?]*&)*(?:sig|signature|x-amz-signature|x-goog-signature|hdnts|hdnea|policy)="""
+    r"""[^\s#"'<>]*"""
+)
+_VLESS_URI = re.compile(r"""(?i)\bvless://[^\s"'<>]+""")
 # Headers are safer removed wholesale — also when a log line has text before them.
 _HEADER_RE = re.compile(r"(?im)(?P<prefix>(?<![A-Za-z0-9_-])(?:authorization|proxy-authorization|cookie|set-cookie)\s*:\s*).*$")
 _BEARER_RE = re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+\-/=]+")
@@ -51,6 +58,8 @@ def is_secret_key(key: object) -> bool:
 def sanitize_text(value: object) -> str:
     """Return human-readable text with credential values removed."""
     text = str(value if value is not None else "")
+    text = _VLESS_URI.sub("vless://<removed>", text)
+    text = _SIGNED_QUERY.sub("?<removed>", text)
     text = _HEADER_RE.sub(lambda m: m.group("prefix") + "<removed>", text)
     text = _BEARER_RE.sub(r"\1<removed>", text)
     text = _URL_USERINFO_RE.sub(lambda m: m.group("prefix") + "<removed>@", text)
@@ -139,7 +148,7 @@ def _stamp(path: Path) -> str:
         st = path.stat()
     except OSError:
         return ""
-    return f"{st.st_size}:{st.st_mtime_ns}"
+    return f"2:{st.st_size}:{st.st_mtime_ns}"
 
 
 def _looked_at(root: Path) -> set:

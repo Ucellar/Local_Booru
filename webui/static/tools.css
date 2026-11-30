@@ -805,7 +805,8 @@ table.diag-table { border-collapse: collapse; width: 100%; margin: 0 0 8px; font
 .trash-bar .brak-filters { margin: 0; }
 .trash-total { margin: 0 0 2px; font-size: 11px; color: var(--muted); }
 .trash-bar .job { margin: 6px 0 0; }
-.random-link { font-size: 11px; }
+/* (v5.44.227) a button (it was a word in 11 px the owner did not find) */
+.random-link { font-size: 11px; padding: 2px 10px; }
 table.info .path { font-size: 11px; }
 
 /* «Подписки → Удалить скачанные»: the sessions of a subscription */
@@ -1097,3 +1098,23 @@ table.info .path { font-size: 11px; }
 :root[data-skin="win98"] .sx-tabs a { border-radius: 0; }
 :root[data-skin="win98"] .sx-ctl select, :root[data-skin="win98"] .sx-ctl input { border: 0; border-radius: 0; box-shadow: var(--sunken); }
 :root[data-skin="win98"] .sx-ctl input.switch { box-shadow: none; }
+
+/* ── (v5.44.231) «Статистика»: the numbers, the days, the titles ── */
+.st h3 { margin: 18px 0 6px; }
+.st-numbers { display: flex; flex-wrap: wrap; gap: 12px; margin: 10px 0 4px; }
+.st-number { flex: 1 1 220px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); }
+.st-number b { display: block; font-size: 22px; line-height: 1.2; }
+.st-number span { display: block; color: var(--muted); }
+.st-number small { display: block; margin-top: 4px; color: var(--muted); }
+.st-chart { display: flex; align-items: flex-end; gap: 3px; height: 120px; padding: 6px 0 0; border-bottom: 1px solid var(--border); }
+.st-day { flex: 1 1 0; display: flex; align-items: flex-end; gap: 1px; height: 100%; min-width: 4px; }
+.st-day i { flex: 1 1 0; display: block; height: var(--h, 0%); min-height: 0; border-radius: 2px 2px 0 0; }
+.st-watch { background: var(--accent, #4a8fd8); }
+.st-read { background: var(--muted, #8a8a8a); }
+.st-axis { display: flex; justify-content: space-between; gap: 8px; margin: 4px 0 0; color: var(--muted); font-size: 11px; }
+.st-legend i { display: inline-block; width: 9px; height: 9px; margin: 0 3px 0 8px; border-radius: 2px; vertical-align: -1px; }
+.st-table { width: 100%; border-collapse: collapse; }
+.st-table th, .st-table td { padding: 4px 8px 4px 0; text-align: left; border-bottom: 1px solid var(--border); }
+.st-table th:not(:first-child), .st-table td:not(:first-child) { width: 9.5em; white-space: nowrap; }
+.st-kind { color: var(--muted); }
+

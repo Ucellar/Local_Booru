@@ -58,6 +58,7 @@ MEDIA_PATHS = ("/thumb/", "/media/", "/poster/", "/manga/cover/", "/manga/thumb/
                "/api/parser/manga/cover",                # (v5.44.125) «Парсер» → «Манга в исходной папке»
                "/api/manhwa/download-cover",             # (v5.44.87) «Загрузки» of «Скачать → По ссылке»
                "/api/catalog/cover",                     # (v5.44.90) a tile of «Лента» of the tabs
+               "/mylist/cover/",                         # (v5.44.232) a tile of «Мой список»
                "/api/downloads/video-cover",             # (v5.44.120) «Загрузки»: the poster of the video going
                "/api/downloads/steam-cover",
                "/api/covers/pic",                        # (v5.44.123) the menu of covers: a site's cover, whole
@@ -508,6 +509,8 @@ class WebUI:
 
         httpd = _PooledHTTPServer((self.host, self.port), _Handler)
         from webui import prefs
+        from core.booru_route import set_provider
+        set_provider(self.settings)
         prefs.sync_download_scheduler(self.settings)
         self.port = int(httpd.server_address[1])
         self._httpd = httpd
@@ -519,6 +522,8 @@ class WebUI:
     def stop(self) -> None:
         if self._httpd is None:
             return
+        from core.booru_route import clear_provider
+        clear_provider(self.settings)
         self._httpd.shutdown()
         self._httpd.close_all()
         self._httpd.server_close()

@@ -117,6 +117,8 @@ PAGES_KEPT = 120
 COVERS_KEPT = 4000
 QUERIES_KEPT = 60                 # queries whose pages shown are remembered (not to show a title twice)
 MAX_PAGE = 100
+YUMMY_SITE = "https://site.yummyani.me"
+YUMMY_API = "https://api.yani.tv"
 VIDEO_PAGE = 40                   # titles of YummyAnime asked a page
 REMANGA_PAGE = 30
 MANGALIB_PAGE = 60
@@ -708,19 +710,10 @@ _STATUS_WORD = {"ongoing": "Выходит", "done": "Завершён", "announ
                 "licensed": "Лицензия"}
 
 
-def _players_here() -> bool:
-    """(v5.44.114) The owner's copy reads the series of its video site (``core/video_dubs``); the public copy has a
-    stand-in (``AVAILABLE = False``) — that site is not in its «Лента»."""
-    from core import video_dubs
-    return bool(getattr(video_dubs, "AVAILABLE", True))
-
-
 def sites_for(kind: str, mode: str) -> tuple:
     """(v5.44.93) The kind's sites the mode of the program shows: «SFW» — not the sites of hentai; «NSFW» — they and
     MangaLib (its «Эротика»); «Всё» — every one."""
     mine = SITES["video" if kind == "video" else kind]
-    if kind == "video" and not _players_here():
-        mine = tuple(s for s in mine if s != "yummy")  # (v5.44.114) the public copy: its titles open nowhere there
     if mode == "sfw":
         return tuple(s for s in mine if s not in ADULT_SITES)
     if mode == "nsfw":
@@ -1061,6 +1054,20 @@ def _lib_url(q: Query, page: int, site: str) -> "tuple[str | None, str]":
     return f"{source.api()}/api/manga?{query}", ""
 
 
+def _yummy_api(settings: dict) -> str:
+    """Configured public catalogue endpoint, independent of the in-app player."""
+    from core import video_sources
+
+    given = str(settings.get("yummy_api_url") or "").strip().rstrip("/")
+    if not given:
+        return YUMMY_API
+    site = video_sources.site_address(given)
+    if site == video_sources.DEFAULT_SITE:
+        return YUMMY_API
+    path = urlparse(given if "://" in given else "https://" + given).path
+    return site + (path if re.fullmatch(r"(/[A-Za-z0-9._~-]+)*", path) else "")
+
+
 def yummy_url(q: Query, page: int, api: str) -> "tuple[str | None, str]":
     _wanted_genres, _left, why = _wanted(q, "yummy")    # (v5.44.137) a genre of the sites of hentai alone («Минет»)
     if why:
@@ -1396,9 +1403,8 @@ def addresses(q: Query, n: int, settings: "dict | None" = None) -> "dict[str, tu
             out[site] = xs_url(q, n)
         elif site == "hfshare":
             out[site] = hfshare_url(q, n)
-        else:
-            from core import video_dubs
-            out[site] = yummy_url(q, n, video_dubs.api_of(settings or {}))
+        elif site == "yummy":
+            out[site] = yummy_url(q, n, _yummy_api(settings or {}))
     return out
 
 
@@ -1512,12 +1518,16 @@ def _mangalib_items(data, q: Query, site: str = "mangalib") -> tuple:
 
 
 def _yummy_items(data, q: Query) -> tuple:
-    from core import video_dubs
-    items = data.get("response") if isinstance(data, dict) else None
+    if isinstance(data, dict) and data.get("error"):
+        detail = data.get("error_title") or data["error"]
+        raise S.SourceError(f"YummyAnime: {str(detail)[:200]}")
+    items = data.get("response", data) if isinstance(data, dict) else data
     if isinstance(items, dict):
         items = items.get("data")
+    if not isinstance(items, list):
+        raise S.SourceError("YummyAnime прислал ответ без списка тайтлов")
     out = []
-    for x in items or []:
+    for x in items:
         if not isinstance(x, dict) or not x.get("anime_url"):
             continue
         poster = _dict(x.get("poster"))
@@ -1532,14 +1542,14 @@ def _yummy_items(data, q: Query) -> tuple:
                                                       if isinstance(n, str)][:2]
         state = _YUMMY_STATUS.get(str(_dict(x.get("anime_status")).get("alias") or ""), "")
         out.append(Item(site="yummy", key=str(x["anime_url"]), names=[n for n in names if n],
-                        url=f"{video_dubs.SITE}/catalog/item/{quote(str(x['anime_url']), safe='')}",
+                        url=f"{YUMMY_SITE}/catalog/item/{quote(str(x['anime_url']), safe='')}",
                         type=alias, shown_type=_TYPE_WORD.get(alias, str(kind.get("shortname") or "")),
                         year=S._int(x.get("year")), cover=cover,
                         rating=round(S._float(_dict(x.get("rating")).get("average")), 1),
                         votes=S._int(_dict(x.get("rating")).get("counters")),
                         adult=age.casefold() == "rx" or "Хентай" in sorts,
                         status="Вышел" if state == "done" else _STATUS_WORD.get(state, "")))
-    return out, len(items or []) >= VIDEO_PAGE
+    return out, len(items) >= VIDEO_PAGE
 
 
 _HENTASIS_ITEM = re.compile(r'<div\b[^>]*\bclass=["\'][^"\']*\bshort-item\b[^"\']*["\'][^>]*>')
@@ -1755,7 +1765,26 @@ _HENTASIS_YEARS: dict = {}             # (site, year) → (its pages, its first 
 
 def _hentasis_text(net, address: str, site: str = "hentasis") -> str:
     body, ctype = net.fetch(address, what=LABELS[site], headers=dict(_PAGE_HEADERS, Referer=_site_of_page(site) + "/"))
-    return S._decoded(body, ctype)
+    text = _video_listing_text(body, ctype, site)
+    # A landing page, sign-in or redesigned homepage may also return HTTP 200.
+    # Check row structure before local filters can legitimately remove every row.
+    landing = {"hentasis": (HENTASIS_SITE + "/", _HENTASIS_ITEM),
+               "hentaixs": (XS_SITE + "/", _XS_ITEM),
+               "hfshare": (HFSHARE_SITE + "/hentai-anime/", _HFSHARE_ITEM)}
+    first, rows = landing[site]
+    if address == first and not rows.search(text) and not re.search(
+            r"ничего не найдено|нет (?:тайтлов|записей|публикаций)|no (?:entries|results|titles) found", text, re.I):
+        raise S.SourceError(f"{LABELS[site]} вернул страницу без узнаваемого списка тайтлов")
+    return text
+
+
+def _video_listing_text(body, ctype, site: str) -> str:
+    text = S._decoded(body, ctype)
+    head = text[:16000].lower()
+    if any(marker in head for marker in ("<title>just a moment", "cf-browser-verification",
+                                         'id="challenge-form"', "/cdn-cgi/challenge-platform/")):
+        raise S.SourceError(f"{LABELS[site]} запросил проверку доступа к каталогу")
+    return text
 
 
 def _year_url(site: str, year: int, page: int = 1) -> str:
@@ -1885,7 +1914,7 @@ def _xs_page(net, address: str, q: Query) -> tuple:
         body, ctype = net.fetch(XS_SITE + "/search.php", method="POST", what=LABELS["hentaixs"],
                                 data={"search": unquote(words.group(1)) if words else "", "submit_s": ""},
                                 headers=dict(_PAGE_HEADERS, Referer=XS_SITE + "/"))
-        items, _more = xs_items(S._decoded(body, ctype), 1, XS_SITE + "/search.php", q)
+        items, _more = xs_items(_video_listing_text(body, ctype, "hentaixs"), 1, XS_SITE + "/search.php", q)
         return items, False                             # every title found — in one answer
     if "#years=" in address:
         return _hentasis_years(net, address, q, "hentaixs")
@@ -1899,6 +1928,8 @@ def _xs_page(net, address: str, q: Query) -> tuple:
             try:
                 text = _hentasis_text(net, _xs_list(k), "hentaixs")
             except S.Missing:
+                if k == 1:
+                    raise
                 break                                   # past its last page
             got, _more = xs_items(text, k, _xs_list(k), q)
             items += [i for i in got if i.key not in seen]
@@ -2058,7 +2089,9 @@ def _haven_page(net, address: str, q: Query) -> tuple:
         if page and int(page.group(1)) > 1 and re.search(r"\b400\b", str(exc)):
             return [], False                               # a page past the last: its WordPress says 400
         raise
-    return haven_items(data), isinstance(data, list) and len(data) >= HAVEN_PAGE
+    if not isinstance(data, list):
+        raise S.SourceError("HentaiHaven прислал ответ без списка тайтлов")
+    return haven_items(data), len(data) >= HAVEN_PAGE
 
 
 def haven_said(net, slug: str) -> "dict | None":
@@ -2198,7 +2231,7 @@ _GOING: dict = {}                                          # address → threadi
 _SHOWN: "OrderedDict[str, dict]" = OrderedDict()          # a query's signature → {page: the name keys it showed}
 _ASKED: "OrderedDict[tuple, float]" = OrderedDict()       # (v5.44.98) (signature, page) → when it was first asked
 _GIVEN: "OrderedDict[tuple, set]" = OrderedDict()         # (v5.44.98) (signature, page) → the tiles' keys given
-_COVERS: "OrderedDict[str, tuple]" = OrderedDict()        # a cover's number → ordered (address, title page) pairs
+_COVERS: "OrderedDict[str, tuple]" = OrderedDict()        # a cover's number → ordered (address, title page, video cover) choices
 
 
 def forget() -> None:
@@ -2233,8 +2266,7 @@ def _headers(site: str) -> dict:
     if site == "remanga":
         source = S.by_name("remanga")
         return {"Accept": "application/json", "Referer": (source.site() if source else "") + "/"}
-    from core import video_dubs
-    return {"Accept": "application/json", "Referer": video_dubs.SITE + "/"}
+    return {"Accept": "application/json", "Referer": YUMMY_SITE + "/"}
 
 
 # ── a site's own tags for the words typed ─────────────────────────────────────────────────────────────────────────
@@ -2410,7 +2442,7 @@ def _page_key(site: str, address: str, q: Query) -> str:
     return address + "#" + repr((q.genres, q.without, q.tags, q.untags, q.years, q.rating))
 
 
-def _ask(site: str, address: str, key: str, q: Query, net, going) -> None:
+def _ask(site: str, address: str, key: str, q: Query, net, going, first_page: bool) -> None:
     from core.redaction import sanitize_text
     label = LABELS.get(site, site)
     try:
@@ -2421,8 +2453,9 @@ def _ask(site: str, address: str, key: str, q: Query, net, going) -> None:
             data = (net or _net()).json(address, what=label, headers=_headers(site))
             items, more = _PARSE[site](data, q)
         got = Got(items=items, more=more)
-    except S.Missing:
-        got = Got()                                   # a page past the last one
+    except S.Missing as exc:
+        missing_catalog = site == "yummy" or (first_page and q.kind == "video")
+        got = Got(error=sanitize_text(str(exc))[:300] or f"{label}: каталог не найден") if missing_catalog else Got()
     except S.SourceError as exc:
         _LOG.info("catalog: %s did not come: %s", label, exc)
         got = Got(error=sanitize_text(str(exc))[:300] or f"{label} не ответил")
@@ -2440,7 +2473,7 @@ def _ask(site: str, address: str, key: str, q: Query, net, going) -> None:
     going.set()
 
 
-def _site_page(site: str, address: str, q: Query, net, again: bool) -> threading.Event:
+def _site_page(site: str, address: str, q: Query, net, again: bool, first_page: bool) -> threading.Event:
     """The event set when the site's page is here (kept, or asked now in a thread of its own)."""
     key = _page_key(site, address, q)
     with _LOCK:
@@ -2456,7 +2489,7 @@ def _site_page(site: str, address: str, q: Query, net, again: bool) -> threading
             if again and kept is not None and kept.error:
                 _PAGES.pop(key, None)       # the retry's polls must await its answer, not reuse the previous error
             going = _GOING[key] = threading.Event()
-            threading.Thread(target=_ask, args=(site, address, key, q, net, going), daemon=True,
+            threading.Thread(target=_ask, args=(site, address, key, q, net, going, first_page), daemon=True,
                              name=f"catalog-{site}").start()
     return going
 
@@ -2468,6 +2501,7 @@ class Result:
     errors: dict = field(default_factory=dict)      # a site's label → why it did not come
     asked: list = field(default_factory=list)       # labels of the sites asked
     skipped: list = field(default_factory=list)     # (label, why) of the sites not asked
+    matches: dict = field(default_factory=dict)      # eligible items per site before library checks and merging
     hidden: int = 0                                 # titles the mode («SFW / Всё / NSFW») did not show
     had: int = 0                                    # (v5.44.93) titles not shown: they are in the program's folders
     late: list = field(default_factory=list)        # (v5.44.98) labels of the sites still asked: their tiles come after
@@ -2496,7 +2530,7 @@ def page(q: Query, n: int = 1, *, wait: "float | None" = None, again: bool = Fal
         while len(_ASKED) > PAGES_ASKED_KEPT:
             _ASKED.popitem(last=False)
         first = _ASKED.get((sig, n), now)
-    waits = {site: _site_page(site, address, q, net, again) for site, (address, _why) in wanted.items() if address}
+    waits = {site: _site_page(site, address, q, net, again, n == 1) for site, (address, _why) in wanted.items() if address}
     deadline = None if wait is None else time.monotonic() + wait
     late = []
     for site, going in waits.items():
@@ -2528,6 +2562,7 @@ def page(q: Query, n: int = 1, *, wait: "float | None" = None, again: bool = Fal
         fits = [i for i in got.items if _tab_fits(i, q)]
         shown = [i for i in fits if _shown_in(i, q)]
         result.hidden += len(fits) - len(shown)
+        result.matches[label] = len(shown)
         answers[site] = shown
         result.more = result.more or got.more
     tiles = _name_first(_merge(answers, SITES[q.kind]), q.text)
@@ -2656,21 +2691,24 @@ def hit_tile(hit, label: str) -> dict:
 
 
 # ── covers ────────────────────────────────────────────────────────────────────────────────────────────────────────
-def cover_id(address: str, page: str = "") -> str:
+def cover_id(address: str, page: str = "", *, video: bool = False) -> str:
     if not address:
         return ""
-    number = hashlib.sha1(address.encode("utf-8")).hexdigest()[:16]
-    return _keep_cover(number, ((address, page),))
+    identity = f"video:{page}:{address}" if video else address
+    number = hashlib.sha1(identity.encode("utf-8")).hexdigest()[:16]
+    return _keep_cover(number, ((address, page, video),))
 
 
 def _cover_choices_id(items: list) -> str:
-    choices = tuple(dict.fromkeys((address, item.url) for item in items
+    choices = tuple(dict.fromkeys((address, item.url, item.site in SITES["video"]) for item in items
                                   for address in (item.cover, *item.cover_alts) if address))
     if not choices:
         return ""
     if len(choices) == 1:
-        return cover_id(*choices[0])                  # keep the shared ID when different tiles use the same picture
-    number = hashlib.sha1(json.dumps(choices, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+        address, page, video = choices[0]
+        return cover_id(address, page, video=video)
+    identity = choices if any(video for _address, _page, video in choices) else tuple(c[:2] for c in choices)
+    number = hashlib.sha1(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
     return _keep_cover(number, choices)
 
 
@@ -2690,10 +2728,13 @@ def cover(number: str, *, net=None) -> "tuple | None":
     if kept is None:
         return None
     from core import manhwa_search as MS, title_covers
-    for address, page in kept:
+    for address, page, video in kept:
         if not page and address.startswith(title_covers.OWN_MARK):  # the owner's own picture has no remote page
             return title_covers.own_picture(address, shrink=COVER_WIDTH)
         got = MS.fetch_cover(address, page, net=net, shrink=COVER_WIDTH)
         if got is not None:
+            if video:
+                from core import video_download_covers
+                video_download_covers.remember_catalog(page, got)
             return got
     return None

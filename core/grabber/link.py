@@ -28,6 +28,11 @@ def parse(url: str) -> tuple[str, str, bool]:
     if not looks_like_link(text):
         raise LinkError("Нужна веб-ссылка — она начинается с https:// или http://")
     host = host_of(text)
+    from core.parser.sites.fapreactor import HOSTS, post_identity
+    if host in HOSTS:
+        if identity := post_identity(text):
+            return host, f"id:{identity[1]}", False
+        raise LinkError("Нужна ссылка на открытый пост Reactor вида /post/123")
     post_id = post_id_from_url(text)
     if host and post_id:
         return host, f"id:{post_id}", False

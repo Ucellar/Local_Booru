@@ -61,7 +61,9 @@ def _prefs(req: Request) -> dict:
     return {"thumbs": "m"}
 
 
-TABS = (("all", "Вся манга", "/manga"), ("feed", "Лента", "/manga/feed"), ("tags", "Теги", "/manga/tags"),
+TABS = (("all", "Вся манга", "/manga"), ("feed", "Лента", "/manga/feed"),
+        ("list", "Мой список", "/manga/list"),         # (v5.44.232) the titles marked (webui/pages/mylist.py)
+        ("tags", "Теги", "/manga/tags"),
         ("artists", "Артисты", "/manga/artists"), ("characters", "Персонажи", "/manga/characters"),
         ("parodies", "Пародии", "/manga/parodies"), ("random", "Случайная", "/manga/random"))
 # (v5.44.90) «Лента» — the titles of the sites, with filters (webui/pages/catalog.py)
@@ -248,9 +250,9 @@ def _sets(items: list) -> list:
     """The сборки of this scan of the folder (made again for another scan or a change by hand)."""
     from core import manga_works as W
     try:
-        stamp = W._manual_file().stat().st_mtime_ns
+        stamp = (W._manual_file().stat().st_mtime_ns, W.SAVED[0])
     except OSError:
-        stamp = 0
+        stamp = (0, W.SAVED[0])
     if _SETS["key"] is not items or _SETS["stamp"] != stamp:
         _SETS.update(key=items, stamp=stamp, sets=W.sets(items, W.manual()))
     return _SETS["sets"]

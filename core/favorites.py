@@ -43,6 +43,7 @@ from pathlib import Path
 from core import gates as G
 from core.download_history import plural
 from core.paths import SETTINGS_DIR
+from core.file_safety import replace_retrying
 
 _LOG = logging.getLogger("local_booru.favorites")
 
@@ -85,7 +86,7 @@ def _save(data: dict) -> None:
     STORE.parent.mkdir(parents=True, exist_ok=True)
     part = STORE.with_name(STORE.name + ".tmp")
     part.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    os.replace(part, STORE)
+    replace_retrying(part, STORE)
 
 
 def _numbers(values, limit: int = MAX_IDS) -> list:

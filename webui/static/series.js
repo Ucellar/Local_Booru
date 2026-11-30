@@ -13,6 +13,70 @@
 // page of before — «Дубляж / Озвучка / Субтитры», several studios at once, «Качество», «в один файл», the weight
 // (/api/videos/find → find-state, measure, download); what downloads for the series goes on its tiles
 // (/api/series/getting, polled).
+// Re-use the displayed placeholder while visible anime covers arrive in the background.
+(() => {
+  "use strict";
+  if (typeof IntersectionObserver !== "function") return;
+  const selector = 'img[src^="/videos/cover/"][src$="-yummy2-"]';
+  const states = new WeakMap();
+  const delays = [2500, 4500, 8000, 13000, 21000, 34000, 55000, 89000];
+
+  function check(img, state) {
+    if (!img.isConnected || img.src !== state.url || !state.visible || document.hidden ||
+        state.busy || state.attempt >= delays.length) return;
+    state.busy = true;
+    setTimeout(() => {
+      if (!img.isConnected || img.src !== state.url || !state.visible || document.hidden) {
+        state.busy = false;
+        return;
+      }
+      state.attempt += 1;
+      const probe = new Image();
+      probe.onload = () => {
+        if (img.isConnected && img.src === state.url) img.src = probe.src;
+      };
+      probe.onerror = () => {
+        state.busy = false;
+        check(img, state);
+      };
+      probe.src = state.url + "&poll=1";
+    }, delays[state.attempt]);
+  }
+
+  const observer = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const image = entry.target;
+      const state = states.get(image);
+      if (state) {
+        state.visible = entry.isIntersecting;
+        check(image, state);
+      }
+    }
+  });
+  function observe() {
+    for (const image of document.querySelectorAll(selector)) {
+      if (states.get(image)?.url === image.src) continue;
+      states.set(image, { url: image.src, attempt: 0, busy: false, visible: false });
+      observer.unobserve(image);
+      observer.observe(image);
+    }
+  }
+  observe();
+  const series = document.getElementById("series-page");
+  if (series) {
+    new MutationObserver(observe).observe(series, { subtree: true, childList: true, attributes: true,
+                                                    attributeFilter: ["src"] });
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      for (const image of document.querySelectorAll(selector)) {
+        const state = states.get(image);
+        if (state) check(image, state);
+      }
+    }
+  });
+})();
+
 (() => {
   "use strict";
   const page = document.getElementById("series-page");
@@ -268,6 +332,10 @@
     if (more && text) more.hidden = text.scrollHeight <= text.clientHeight + 2;
     const waiting = $("[data-sv-waiting]");          // «Читаю тайтл с …»: the site has answered (or said why not)
     if (waiting && !(M.site && M.site.pending)) waiting.remove();
+    // (v5.44.232) «Мой список»: a title of a site is offered once the site has answered (not one it hides or refuses)
+    if (LB.myList && !M.series && M.site && !M.site.pending && !M.site.error && !M.site.hidden && M.title) {
+      LB.myList.ready(!!M.hentai);
+    }
     siteFields();
   }
   // what the site says of its title (its ratings with the votes, its facts, the voice-overs), folded
@@ -628,7 +696,8 @@
     words.push(e.disk.length ? "в папке" : e.site.length ? "на сайте, онлайн"
       : e.where === "external" ? "открыть страницу тайтла на сайте" : "нет ни в папке, ни на сайте");
     const dl = dlOf(e);
-    if (dl) words.push(dl.words);
+    if (e.chosen && e.chosen.name) words.push("Для просмотра: " + e.chosen.name);
+    if (dl) words.push("Загрузка: " + dl.words);
     return words.join(", ");
   }
   function tile(e) {
@@ -675,11 +744,11 @@
     }
     wasDone.set(e.key, !!e.done);
     let sub = "";
-    if (dl) sub = dl.sub;
-    else if (e.here && e.place) sub = "▶ " + clock(e.place[0]);
+    if (e.here && e.place) sub = "▶ " + clock(e.place[0]);
     else if (e.done) sub = "досмотрена";
-    else if (e.new) sub = "новая";
+    else if (e.chosen && e.chosen.where === "site") sub = "онлайн";
     else if (e.disk.length) sub = "в папке";
+    else if (e.site.length) sub = "онлайн";
     else if (e.where === "external") sub = "На сайте ↗";
     a.querySelector(".sv-tile-sub").textContent = sub;
     const bar = a.querySelector(".sv-tile-bar");
@@ -716,19 +785,38 @@
     if (r.top > window.innerHeight * 0.55 || r.bottom < 80) box.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
+  function episodeModes(download) {
+    const nav = el("div", "sv-modes");
+    nav.setAttribute("role", "group");
+    nav.setAttribute("aria-label", "Режим выбора серий");
+    for (const [mode, label] of [["watch", "Просмотр"], ["download", "Скачивание"]]) {
+      const button = el("button", "", label);
+      button.type = "button";
+      button.dataset.svMode = mode;
+      const active = (mode === "download") === download;
+      button.setAttribute("aria-pressed", String(active));
+      if (!active) button.addEventListener("click", mode === "download" ? openGet : () => {
+        closeGet();
+        $("[data-sv-mode=watch]")?.focus();
+      });
+      nav.append(button);
+    }
+    return nav;
+  }
+
   function listHead() {
     const c = M.counts || {};
     const head = el("div", "sv-list-head");
-    const h = el("h2", "", M.site.player_numbers ? "Номера в плеерах " : "Серии ");
+    const h = el("h2", "", M.site.player_numbers ? "Номера в плеерах " : "Выберите серию для просмотра ");
     h.id = "sv-eps-h";
-    h.append(el("span", "sv-count", String(c.total || 0)));
+    h.append(el("span", "sv-count", "(" + (c.total || 0) + ")"));
     head.append(h);
     if (!phone) head.append(legend());
     const tools = el("div", "sv-list-tools");
     if ((M.voices || []).length > 1 || (M.voices || []).some((v) => v.site.length)) {
       // the voice-over of the series — one choice for every episode (one of them in another: «Озвучка» of the player)
       const pick = el("div", "sv-voice-pick");
-      if (!phone) pick.append(el("span", "sv-voice-label", "Смотреть в озвучке"));
+      pick.append(el("span", "sv-voice-label", "Озвучка"));
       const now = currentVoice();
       const button = el("button", "sv-voice-now");
       button.type = "button";
@@ -740,6 +828,10 @@
       button.append(el("b", "", now ? now.name : "как в файлах серий"), icon("chev", 13));
       button.addEventListener("click", () => openVoices(null, button));
       pick.append(button);
+      if (now) {
+        const coverage = el("small", "sv-voice-coverage", voiceLine(now));
+        pick.append(coverage);
+      }
       tools.append(pick);
     }
     if (episodes().length > 1 && !phone) {
@@ -766,7 +858,7 @@
       li.append(swatch, text);
       ul.append(li);
     };
-    if (M.series) item("disk", "в папке — " + (c.disk || 0));
+    if (M.series) item("disk", "серий в папке — " + (c.disk || 0));
     const external = episodes().filter((e) => e.where === "external").length;
     if (c.site) item("site", (external ? "онлайн в LB — " : M.series ? "только на сайте — " : "на сайте — ") + c.site);
     if (external) item("external", "в плеере сайта — " + external);
@@ -797,8 +889,11 @@
     const src = eps.querySelector("[data-sv-src]") || el("section", "sv-src");
     src.dataset.svSrc = "";
     src.setAttribute("aria-label", "Откуда серии");
+    const before = eps.querySelector(".sv-tiles");             // (v5.44.213) the place scrolled to in its window
+    const scrolled = before ? before.scrollTop : 0;
     eps.textContent = "";
     eps.hidden = !!(picker && !phone);
+    if (M.get && M.get.url && !M.single) eps.append(episodeModes(false));
     eps.append(listHead());
     const box = el("div", "sv-going");
     box.dataset.svGoing = "";
@@ -820,6 +915,7 @@
     // other hundred or order chosen, the site's episodes read.  Drawn again with the same tiles (a download's news,
     // an episode watched) the list stands — or goes on coming from where it was, if it has not finished
     const showing = [hundred, newestFirst ? "new" : "old", all.length ? "some" : "none"].join("|");
+    const sameTiles = showing === tilesShown;
     if (showing !== tilesShown) {
       const first = tilesShown === null;
       tilesShown = showing;
@@ -843,7 +939,15 @@
       group = e.group;
       grid.append(tile(e));
     });
+    // (v5.44.213) a window of five rows (series.css): a long list — or one still asked of the site — keeps its
+    // height from the start; the episode in the player is shown inside it
+    if (!phone && (to - from + 1 > 60 || (M.site && M.site.pending))) grid.classList.add("tall");
     eps.append(grid);
+    if (!phone) {
+      const now = grid.querySelector(".sv-tile.now");
+      if (sameTiles) grid.scrollTop = scrolled;                 // drawn again (a download's news): it stays
+      else if (now && now.offsetTop + now.offsetHeight > grid.clientHeight) grid.scrollTop = Math.max(0, now.offsetTop - 54);
+    }
     if (!all.length) {
       eps.append(el("p", "sv-hint", M.site && M.site.pending ? "Читаю серии с " + siteName() + "…"
         : "Серий пока нет" + (M.site && M.site.can && !M.site.online ? " — включите «Смотреть онлайн» ниже" : "")));
@@ -891,9 +995,17 @@
       head.textContent = g.merging ? "Собираю озвучки серии в один файл…"
         : (g.paused ? "Пауза: " : "Скачивается в папку: ") + (now ? "серия " + now.label + (now.group ? " · " + shortName(now.group) : "")
           + " — " + pct + "%" : "готовлю файлы…");
-      more.textContent = ["готово " + (g.ended || 0) + " из " + plural(g.count || 0, FILES),
+      const failures = new Map();
+      for (const pair of g.pairs || []) {
+        if (!["failed", "dead"].includes(pair.state)) continue;
+        const group = pair.group || "Файлы";
+        if (!failures.has(group)) failures.set(group, []);
+        failures.get(group).push(pair.label);
+      }
+      more.textContent = ["обработано " + (g.ended || 0) + " из " + plural(g.count || 0, FILES),
         g.eta >= 60 ? "ещё около " + minutesWords(g.eta) : "", releasesWords(g.groups), qualityWords(g.quality),
-        g.merge ? "в один файл" : ""].filter(Boolean).join(" · ");
+        g.merge ? "в один файл" : "",
+        ...Array.from(failures, ([group, labels]) => "Не скачались: " + group + " · серии " + ranges([...new Set(labels)]))].filter(Boolean).join(" · ");
     } else {
       head.textContent = "В очереди скачивания — " + (q.place > 1 ? q.place + "-м" : "следующим");
       more.textContent = [q.before ? "начнётся после «" + q.before + "»" : "начнётся само",
@@ -983,7 +1095,7 @@
     return b;
   }
   // a sheet of choices at the bottom of the phone's screen (the voice-overs of an episode or of the series)
-  function sheet(title, sub, groups) {
+  function sheet(title, sub, groups, anchor) {
     const old = document.querySelector(".sv-sheet-wrap");
     if (old) old.remove();
     const wrap = el("div", "sv-sheet-wrap");
@@ -1001,11 +1113,24 @@
       items.forEach((node) => box.append(node));
     });
     box.append(el("p", "sv-sheet-foot", "Выбор помнится для сериала: следующие серии пойдут в этой же озвучке."));
-    const close = () => wrap.remove();
+    const dismiss = el("button", "sv-btn", "Закрыть");
+    dismiss.type = "button";
+    const close = () => {
+      wrap.remove();
+      document.dispatchEvent(new Event("sv-chooser-change"));
+      anchor?.focus();
+    };
+    dismiss.addEventListener("click", close);
+    wrap.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") { event.preventDefault(); close(); }
+    });
+    box.append(dismiss);
     dim.addEventListener("click", close);
     box.addEventListener("click", (event) => { if (event.target.closest(".sv-var")) setTimeout(close, 50); });
     wrap.append(dim, box);
     document.body.append(wrap);
+    document.dispatchEvent(new Event("sv-chooser-change"));
+    (box.querySelector('[aria-pressed="true"]') || dismiss).focus();
     return wrap;
   }
   function openVoices(e, anchor) {
@@ -1014,7 +1139,7 @@
       if (phone) {
         sheet("Озвучка — " + e.name.toLowerCase(), "что есть у этой серии", [
           ["В папке — с диска", "folder", disk.map((v) => variantButton(e, v))],
-          ["С сайта — онлайн, без скачивания", "globe", site.map((v) => variantButton(e, v))]]);
+          ["С сайта — онлайн, без скачивания", "globe", site.map((v) => variantButton(e, v))]], anchor);
         return;
       }
       popover(anchor, [["В папке", disk.map((v) => variantButton(e, v))], ["С сайта, онлайн", site.map((v) => variantButton(e, v))]]);
@@ -1032,15 +1157,17 @@
     };
     const disk = all.filter((v) => v.disk.length).map(item);
     const site = all.filter((v) => !v.disk.length).map(item);
-    if (phone) sheet("Озвучка сериала", "что есть у его серий", [["В папке — с диска", "folder", disk], ["С сайта — онлайн, без скачивания", "globe", site]]);
+    if (phone) sheet("Озвучка сериала", "что есть у его серий", [["В папке — с диска", "folder", disk], ["С сайта — онлайн, без скачивания", "globe", site]], anchor);
     else popover(anchor, [["В папке", disk], ["С сайта, онлайн", site]]);
   }
   function popover(anchor, groups) {
     const old = document.querySelector(".sv-pop");
-    if (old) { old.remove(); if (old.anchorFor === anchor) return; }
+    if (old) { old.closePopover(); if (old.anchorFor === anchor) return; }
     const pop = el("div", "sv-pop");
     pop.anchorFor = anchor;
     pop.setAttribute("role", "dialog");
+    pop.setAttribute("aria-label", "Выбор озвучки");
+    anchor.setAttribute("aria-expanded", "true");
     groups.forEach(([label, items]) => {
       if (!items.length) return;
       pop.append(el("p", "sv-pop-head", label));
@@ -1049,11 +1176,16 @@
       pop.append(g);
     });
     anchor.insertAdjacentElement("afterend", pop);
+    document.dispatchEvent(new Event("sv-chooser-change"));
     const close = () => {
+      anchor.setAttribute("aria-expanded", "false");
       pop.remove();
+      document.dispatchEvent(new Event("sv-chooser-change"));
       document.removeEventListener("click", away, true);
       document.removeEventListener("keydown", escape, true);
     };
+    pop.closePopover = close;
+    (pop.querySelector('[aria-pressed="true"]') || pop.querySelector("button"))?.focus({ preventScroll: true });
     function away(event) {
       if (pop.contains(event.target) || event.target === anchor || anchor.contains(event.target)) return;
       close();
@@ -1063,7 +1195,7 @@
       close();
       if (anchor.focus) anchor.focus();
     }
-    setTimeout(() => document.addEventListener("click", away, true), 0);
+    document.addEventListener("click", away, true);
     document.addEventListener("keydown", escape, true);
     pop.addEventListener("click", (event) => { if (event.target.closest(".sv-var")) setTimeout(close, 50); });
   }
@@ -1118,6 +1250,7 @@
                known: { releases: {}, picture: null, lower: { episodes: 0, height: 0 } }, again: false,
                asking: 0, askTimer: 0 };
     drawGet();
+    document.dispatchEvent(new Event("sv-chooser-change"));
     focusGet();
     findGet(picker);
   }
@@ -1128,12 +1261,14 @@
     const holder = $("[data-sv-list]");
     if (holder) {
       holder.classList.remove("getting");
+      holder.setAttribute("aria-labelledby", "sv-eps-h");
       const box = holder.querySelector("[data-sv-get]");
       if (box) box.remove();
       const eps = holder.querySelector("[data-sv-eps]");
       if (eps) eps.hidden = false;
     }
     document.removeEventListener("keydown", getKeys, true);
+    document.dispatchEvent(new Event("sv-chooser-change"));
   }
   function getKeys(event) {              // Escape closes it (not while a list of choices of the page is open)
     if (event.key !== "Escape" || document.querySelector(".sv-pop")) return;
@@ -1182,6 +1317,7 @@
       document.addEventListener("keydown", getKeys, true);
     }
     holder.classList.add("getting");
+    holder.setAttribute("aria-labelledby", "sv-get-h");
     const eps = holder.querySelector("[data-sv-eps]");
     if (eps) eps.hidden = true;
     return box;
@@ -1309,7 +1445,7 @@
     close.setAttribute("aria-label", "Закрыть «Скачать серии»");
     close.addEventListener("click", closeGet);
     head.append(close);
-    box.append(head);
+    box.append(episodeModes(true), head);
     if (p.phase !== "ready") {
       const line = el("p", "sv-get-wait" + (p.phase === "failed" ? " bad" : ""));
       line.setAttribute("role", p.phase === "failed" ? "alert" : "status");
@@ -1420,8 +1556,7 @@
       again.append(againTick, el("span", "", ""));
       side.append(quality, merge, pic, again);
       if (!phone) {
-        side.append(el("p", "sv-get-note", "Плееры: Kodik — до 720p, CVH — до 1080p, AniLiberty — до 1080p. Программа " +
-          "берёт лучший в пределах качества."));
+        side.append(el("p", "sv-get-note", "Доступное качество зависит от серии и плеера."));
       }
       top.append(side);
     }
@@ -1440,7 +1575,7 @@
     });
     // the episodes
     const eh = el("div", "sv-get-eps-head");
-    eh.append(el("h3", "", "Серии"));
+    eh.append(el("h3", "", "Серии для скачивания"));
     const counted = el("span", "sv-get-counted");
     counted.dataset.svGetCounted = "";
     eh.append(counted);
@@ -1487,7 +1622,7 @@
     const sum = el("span", "sv-get-sum");
     sum.dataset.svGetSum = "";
     foot.append(go, sum);
-    box.append(foot);
+    box.append(LB.videoFollow(p.found, p.find, () => p.dubs ? p.quality : "", () => !!(p.dubs && p.merge)), foot);
     paintGet();
   }
   function notes(p) {                    // [words, a warning, a link after them] of what the find said of the files
@@ -1498,7 +1633,7 @@
       (x.borrowed || []).forEach((other) => out.push(["Не этого тайтла: " + x.site + " приложил к странице видео тайтла «" +
         other.title + "» — их здесь нет, чтобы под этим именем не скачались чужие серии.", true]));
     });
-    // (v5.44.152) the voice-overs only in players the program takes nothing from: by player — why, where to watch
+    // Catalogue entries without a playable address remain visible with the site's link.
     const page = /^https?:\/\//.test(f.page_url || "") ? { href: f.page_url, text: "Смотреть на сайте" } : null;
     if (p.dubs) (f.closed || []).forEach((c) => out.push(["Только в плеере " + c.player + ": " + c.names.join(", ") +
       ". " + c.why + ".", false, page]));
@@ -1550,7 +1685,7 @@
     const real = p.known.releases[g];
     const size = real && real.known ? real.height + "p" : best ? "до " + best + "p" : "";
     const cut = !real || real.clean === null || real.clean === undefined ? ""
-      : real.clean ? "без перемонтажа" : "перемонтаж студии";
+      : real.clean ? "по длительности похоже на оригинал" : "возможен перемонтаж";
     return [size, cut, players.join(", "), count].filter(Boolean).join(" · ");
   }
   function pickTile(p, label) {
@@ -1677,8 +1812,9 @@
       const on = !!(p.merge && pic && pic.group && voicesOf(p).length);
       picNote.hidden = !on;
       if (on) {
-        const cut = pic.clean === true ? ", без перемонтажа" : pic.clean === false ? ", перемонтаж студии" : "";
-        picNote.textContent = "Картинка серий — от «" + pic.title + "»: " + pic.height + "p" + cut
+        const cut = pic.clean === true ? ", по длительности похоже на оригинал" : pic.clean === false ? ", возможен перемонтаж" : "";
+        const size = pic.height_known ? pic.height + "p" : "разрешение неизвестно";
+        picNote.textContent = "Кандидат на картинку серий — «" + pic.title + "»: " + size + cut
           + (pic.lent ? ". Её озвучка не отмечена — скачается только ради картинки, её звук в файл серии не пойдёт." : ".");
       }
       const lower = p.known.lower || {};
@@ -1687,8 +1823,8 @@
       if (!can) { p.again = false; againTick.checked = false; }
       else {
         againTick.closest("label").querySelector("span").textContent = "Заменить картинку у "
-          + plural(lower.episodes, ["серии", "серий", "серий"]) + " в папке: сейчас до " + lower.height + "p, станет "
-          + pic.height + "p";
+          + plural(lower.episodes, ["серии", "серий", "серий"]) + " в папке: сейчас до " + lower.height + "p"
+          + (pic.height_known ? ", кандидат " + pic.height + "p" : "");
       }
     }
     const busy = goingNow();
@@ -1944,7 +2080,11 @@
     holder.append(h);
     const from = el("span", "sv-from " + (v.where === "site" ? "site" : "disk"));
     from.append(icon(v.where === "site" ? "globe" : "folder", 12), v.where === "site" ? "с " + siteName() + ", без скачивания" : "из папки");
-    holder.append(from);
+    if (v.where === "disk" || v.where === "site") holder.append(from);
+    const preferred = currentVoice();
+    if (preferred && v.where && preferred.key !== v.key) {
+      holder.append(el("span", "sv-stream", "Для сериала выбрана «" + preferred.name + "», эта серия откроется в «" + v.name + "»."));
+    }
     if (mine && mine.where === "site" && (mine.player_name || mine.quality)) {   // whose stream, how good
       holder.append(el("span", "sv-stream", [mine.player_name, mine.quality].filter(Boolean).join(" · ")));
     }
@@ -1963,6 +2103,7 @@
       const d = (M.dubs || []).find((x) => x.name === v.dub) || {};
       const players = d.players || [];
       const picked = M.picks || {};
+      if (players.length === 1 && !(mine && mine.player_name)) picks.append(el("span", "sv-stream", "Плеер · " + players[0].name));
       if (players.length > 1) {
         picks.append(selectPick("Плеер", "player", [["", "Авто"]].concat(players.map((p) => [p.key, p.name])),
                                 picked.player || ""));
@@ -2095,7 +2236,9 @@
     if (!phone) {
       if (engine && engine.where === "disk") holder.append(openOutside());
       const keys = el("span", "sv-keys");
-      keys.innerHTML = "<kbd>Пробел</kbd> пауза · <kbd>←</kbd><kbd>→</kbd> предыдущая / следующая серия · <kbd>F</kbd> во весь экран";
+      // (v5.44.214) the keys of a player as Kodik's: ← → jump 5 s over the player (elsewhere — the episodes)
+      keys.innerHTML = "<kbd>Пробел</kbd> пауза · <kbd>←</kbd><kbd>→</kbd> 5 с назад / вперёд (мышь над плеером; " +
+        "вне его — серия) · <kbd>↑</kbd><kbd>↓</kbd> громкость · <kbd>M</kbd> звук · <kbd>F</kbd> во весь экран";
       holder.append(keys);
     }
   }
@@ -2345,7 +2488,44 @@
     if (video && video.dataset.skips) { try { return JSON.parse(video.dataset.skips) || {}; } catch (_) { return {}; } }
     return {};
   }
+  // (v5.44.225) the episode's opening and ending not looked for yet ("wait"): the program looks for them now (the
+  // episode opened and the next two) — asked again while this file is in the player, and marked when they come
+  const SKIPS_EVERY = 15000;
+  const SKIPS_TRIES = 40;                     // (10 minutes)
+  let skipsAsked = "";
+  let skipsTimer = 0;
+  function skipsLater() {
+    const file = engine && engine.where === "disk" ? String(engine.file || "") : "";
+    const key = file ? (engine.ep || "") + "|" + file : "";
+    if (!key || !skipsOf().wait) {
+      clearTimeout(skipsTimer);
+      skipsAsked = "";
+      return;
+    }
+    if (key === skipsAsked) return;             // (asked already)
+    clearTimeout(skipsTimer);
+    skipsAsked = key;
+    let tries = 0;
+    const still = () => skipsAsked === key && engine && engine.where === "disk" && String(engine.file || "") === file;
+    const ask = async () => {
+      if (!still()) return;
+      let got = null;
+      try { got = await getJson("/api/videos/skips/" + encodeURIComponent(file)); } catch (_) { got = null; }
+      if (!still()) return;
+      if (got) {                                // what is known now (more may come: compared with more episodes)
+        engine.skips = got;
+        if (nbox) nbox.dataset.skips = JSON.stringify(got);
+        if (video) video.dataset.skips = JSON.stringify(got);
+        if (!got.wait) skipsAsked = "";
+        marksDraw();
+        if (!got.wait) return;
+      }
+      if (++tries < SKIPS_TRIES) skipsTimer = setTimeout(ask, SKIPS_EVERY);
+    };
+    skipsTimer = setTimeout(ask, SKIPS_EVERY);
+  }
   function marksDraw() {
+    skipsLater();
     const skips = skipsOf();
     // the file's length its sound was measured with (the stretches' own clock), else the player's
     const length = Number(skips.length) || Number(duration) || (engine && engine.length) ||
@@ -2368,14 +2548,15 @@
     if (!holder) return;
     holder.textContent = "";
     if (!(length > 0)) return;
-    ["opening", "ending"].forEach((kind) => {
+    const names = { intro: "вступление", recap: "краткое содержание", opening: "опенинг", ending: "эндинг" };
+    Object.keys(names).forEach((kind) => {
       const span = skips[kind];
       if (!Array.isArray(span) || !(span[1] > span[0])) return;
-      const mark = el("span", "sv-mark-bar " + (kind === "opening" ? "op" : "ed"));
+      const mark = el("span", "sv-mark-bar " + (kind === "opening" ? "op" : kind === "ending" ? "ed" : kind));
       mark.style.left = Math.max(0, Math.min(100, 100 * span[0] / length)).toFixed(2) + "%";
       mark.style.width = Math.max(0.4, Math.min(100, 100 * (span[1] - span[0]) / length)).toFixed(2) + "%";
-      mark.title = (kind === "opening" ? "Опенинг " : "Эндинг ") + clock(span[0]) + "–" + clock(span[1]);
-      mark.append(el("em", "", kind === "opening" ? "опенинг" : "эндинг"));
+      mark.title = (names[kind] + " ") + clock(span[0]) + "–" + clock(span[1]);
+      mark.append(el("em", "", names[kind]));
       holder.append(mark);
     });
   }
@@ -2444,7 +2625,7 @@
       go.append(el("span", "", "Следующая: " + after.name.toLowerCase()), icon("forth", 16));
       go.addEventListener("click", (event) => { event.preventDefault(); goTo(after, fullSize); });
       inside.append(go);
-      const where = !after.disk.length ? "с " + siteName() + ", онлайн — в папке её нет" : "из папки";
+      const where = (after.chosen || {}).where === "site" && after.disk.length ? "с " + siteName() + ", онлайн" : !after.disk.length ? "с " + siteName() + ", онлайн — в папке её нет" : "из папки";
       const what = el("p", "sv-end-what");
       if (after.title) what.append("«" + after.title + "» · ");
       what.append(el("span", after.disk.length ? "disk" : "site", where));
@@ -2567,6 +2748,21 @@
     const done = $("[data-sv-done]");
     const mute = $("[data-sv-mute]");
     const vol = $("[data-sv-vol]");
+    let idleTimer = 0;
+    function wake() {
+      clearTimeout(idleTimer);
+      play.classList.remove("sv-idle");
+      if (video.paused || video.ended) return;
+      idleTimer = setTimeout(() => {
+        if (!video.paused && !play.querySelector("button:hover, input:hover, :focus-visible:not(.sv-screen)") &&
+            !document.querySelector(".sv-pop, .sv-sheet-wrap, [data-sv-get]")) play.classList.add("sv-idle");
+      }, 2600);
+    }
+    for (const type of ["pointermove", "pointerleave", "pointerdown", "focusin", "keydown"]) play.addEventListener(type, wake);
+    for (const type of ["play", "pause"]) video.addEventListener(type, wake);
+    document.addEventListener("fullscreenchange", wake);
+    document.addEventListener("sv-chooser-change", wake);
+    play.addEventListener("sv-full-change", wake);
     let seeking = false;
     const paint = () => {
       const d = video.duration && isFinite(video.duration) ? video.duration : duration;
@@ -2605,8 +2801,10 @@
     });
     if (toggle) toggle.addEventListener("click", () => togglePlay());
     if (bigButton) bigButton.addEventListener("click", () => togglePlay());
+    screen.tabIndex = 0;
     screen.addEventListener("click", (event) => {
       if (event.target.closest("button, a, select, input, .sv-end")) return;
+      screen.focus({ preventScroll: true });
       togglePlay();
     });
     screen.addEventListener("dblclick", (event) => {
@@ -2624,7 +2822,27 @@
         const d = video.duration || duration;
         if (d > 0) video.currentTime = d * range.value / 1000;
       });
+      // (v5.44.214) the time under the mouse on the seek line, as in the window's own player (booru.css .nv-seek-tip)
+      const line = range.closest("[data-sv-seek]");
+      const tip = el("span", "nv-seek-tip sv-seek-tip");
+      tip.hidden = true;
+      tip.setAttribute("aria-hidden", "true");
+      line.append(tip);
+      range.addEventListener("pointermove", (event) => {
+        const d = video.duration && isFinite(video.duration) ? video.duration : duration;
+        if (event.pointerType === "touch" || !(d > 0)) { tip.hidden = true; return; }
+        const r = line.getBoundingClientRect();
+        const share = Math.min(1, Math.max(0, (event.clientX - r.left) / Math.max(1, r.width)));
+        tip.textContent = clock(d * share);
+        tip.style.left = Math.min(r.width - 24, Math.max(24, event.clientX - r.left)) + "px";
+        tip.hidden = false;
+      });
+      range.addEventListener("pointerleave", () => { tip.hidden = true; });
     }
+    video.addEventListener("volumechange", () => {
+      if (vol) vol.value = String(Math.round(video.volume * 100));
+      if (mute) mute.dataset.muted = video.muted ? "1" : "0";
+    });
     if (mute) mute.addEventListener("click", () => { video.muted = !video.muted; mute.dataset.muted = video.muted ? "1" : "0"; });
     if (vol) vol.addEventListener("input", () => { video.volume = Number(vol.value) / 100; video.muted = false; mute.dataset.muted = "0"; });
     page.querySelectorAll("[data-sv-full]").forEach((b) => b.addEventListener("click", () => fullScreen()));
@@ -2647,6 +2865,7 @@
     if (inApp) {                                 // the window: the page's player over the page, the window full screen
       const on = !play.classList.contains("sv-fullscreen");
       play.classList.toggle("sv-fullscreen", on);
+      play.dispatchEvent(new Event("sv-full-change"));
       document.documentElement.classList.toggle("lb-video-full", on);
       if (LB.appRequest) LB.appRequest("video-screen", { on }).catch(() => {});
       return;
@@ -2664,13 +2883,28 @@
   document.addEventListener("fullscreenchange", () => {
     if (play) play.classList.toggle("sv-whole", !!document.fullscreenElement);
   });
+  const overPlay = (target) => !!play && (play.contains(target) || play.matches(":hover, .sv-fullscreen, :fullscreen"));
   document.addEventListener("keydown", (event) => {
     if (!video || !play || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
     const target = event.target;
-    if (target && target.closest && target.closest("input:not([type=range]), textarea, select, [contenteditable]")) return;
+    if (target?.closest?.("input, textarea, select, [contenteditable], [role=dialog]") ||
+        document.querySelector(".sv-sheet-wrap, .sv-pop, [data-sv-get]")) return;
     if (event.code === "Space" && !(target.closest && target.closest("button, a"))) {
       event.preventDefault();
       togglePlay();
+    } else if ((event.code === "ArrowUp" || event.code === "ArrowDown") &&
+               (overPlay(target) || (!video.paused && !target?.closest?.("[role=listbox], [role=menu], [role=tablist]")))) {
+      // (v5.44.214) as Kodik's: the mouse over the player, or it plays (a tile clicked before took the arrows)
+      event.preventDefault();
+      video.volume = Math.max(0, Math.min(1, video.volume + (event.code === "ArrowUp" ? 0.05 : -0.05)));
+      video.muted = false;
+    } else if (event.code === "KeyM") {
+      event.preventDefault();
+      video.muted = !video.muted;
+    } else if ((event.code === "ArrowLeft" || event.code === "ArrowRight") && !event.shiftKey && overPlay(target)) {
+      if (target.closest && target.closest("input[type=range]")) return;
+      event.preventDefault();                   // over the player ← → jump 5 s (as Kodik's); elsewhere — the episodes
+      video.currentTime = Math.max(0, (video.currentTime || 0) + (event.code === "ArrowLeft" ? -5 : 5));
     } else if (event.code === "KeyF") {
       event.preventDefault();
       fullScreen();

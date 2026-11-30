@@ -135,3 +135,5 @@
 @media (prefers-reduced-motion: reduce) {
   .dl .dl-bar i, .dl input[type="checkbox"].switch::before { transition: none; }
 }
+
+.dl .dl-done-panel select { max-width: 100%; min-width: 0; }

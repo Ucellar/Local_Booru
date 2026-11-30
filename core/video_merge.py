@@ -40,6 +40,10 @@ from pathlib import Path
 from threading import Lock
 
 from core import download_telemetry
+from core.video_download import VIDEO_FILES
+
+SOURCE_VIDEO_EXTS = tuple(dict.fromkeys((".mp4", ".ts", *VIDEO_FILES)))
+SOURCE_EXTS = (*SOURCE_VIDEO_EXTS, ".aac")
 
 _LOG = logging.getLogger("local_booru.video")
 
@@ -90,7 +94,7 @@ THUMB_FROM = 480            # a frame is cut down to about this width before it 
 _EIGHT_BIT = {"yuv420p", "yuvj420p", "yuv422p", "yuvj422p", "yuv444p", "yuvj444p", "nv12", "nv21", "gray"}
 
 
-def thumb(frame):
+def thumb(frame, scaler=None):
     """A frame's tiny grey picture (``SIZE[0] + 1`` × ``SIZE[1]``, int16).  Made small from a large frame directly, the
     scaler spends most of the time (4K: ~6 ms a frame — the owner's computer decoded 4K at ~1000 frames a second and
     made prints of ~150; a video card does not help: the frames are brought back to the processor slower), so its
@@ -103,7 +107,9 @@ def thumb(frame):
         k = max(1, frame.width // THUMB_FROM)
         luma = np.frombuffer(plane, dtype=np.uint8).reshape(-1, plane.line_size)[:frame.height:k, :frame.width:k]
         small = av.VideoFrame.from_ndarray(np.ascontiguousarray(luma), format="gray")
-        return small.reformat(width=SIZE[0] + 1, height=SIZE[1]).to_ndarray().astype(np.int16)
+        if scaler is None:
+            scaler = av.video.reformatter.VideoReformatter()
+        return scaler.reformat(small, width=SIZE[0] + 1, height=SIZE[1]).to_ndarray().astype(np.int16)
     return frame.to_ndarray(format="gray", width=SIZE[0] + 1, height=SIZE[1]).astype(np.int16)
 
 
@@ -129,6 +135,8 @@ def prints_of(path: Path, *, stop=None, cache: Path | None = None, keys: bool = 
         except Exception as exc:   # noqa: BLE001 - a cut-short or foreign file (BadZipFile, EOFError …): made anew
             _LOG.info("prints of %s not read from %s: %s: %s", path.name, cache, type(exc).__name__, exc)
     times, bits = [], []
+    # One conversion context per decoder. Recreating the identical scaler on every frame dominates alignment.
+    scaler = av.video.reformatter.VideoReformatter()
     try:
         with av.open(str(path)) as box:
             if not box.streams.video:
@@ -162,7 +170,7 @@ def prints_of(path: Path, *, stop=None, cache: Path | None = None, keys: bool = 
                     continue
                 if end is not None and frame.time > end:
                     break
-                grey = thumb(frame)
+                grey = thumb(frame, scaler)
                 bits.append(np.packbits((grey[:, 1:] > grey[:, :-1]).ravel()))
                 times.append(frame.time)
     except av.FFmpegError as exc:
@@ -284,6 +292,8 @@ class Detail:
         self.path, self.stop = Path(path), stop
 
     def frames(self, start: float, end: float) -> Prints | None:
+        if self.path.suffix.lower() == ".aac":  # CVH saved key prints separately. This input contains only audio.
+            return None
         try:
             return prints_of(self.path, stop=self.stop, start=start, end=end)
         except MergeError as exc:
@@ -699,6 +709,13 @@ def merge(picture: Path, tracks: list[Track], target: Path, *, stop=None) -> flo
                 av.open(file, "w", format="matroska") as out:
             video = box.streams.video[0]
             vout = out.add_stream_from_template(video)
+            vout.metadata.update(video.metadata)
+            if video.codec_context.bit_rate:
+                vout.metadata["BPS"] = str(video.codec_context.bit_rate)
+            subouts = {st.index: out.add_stream_from_template(st) for st in box.streams.subtitles}
+            for st in box.streams.subtitles:
+                subouts[st.index].metadata.update(st.metadata)
+                subouts[st.index].disposition = st.disposition
             aouts = []
             for track, (rate, layout, config, _packets) in zip(tracks, sounds):
                 stream = out.add_stream("aac", rate=rate, layout=layout)
@@ -712,7 +729,7 @@ def merge(picture: Path, tracks: list[Track], target: Path, *, stop=None) -> flo
                 queue += [(when, n, frame) for when, frame in packets]
             queue.sort(key=lambda q: (q[0], q[1]))
             q = 0
-            for packet in box.demux(video):
+            for packet in box.demux(video, *box.streams.subtitles):
                 if stop is not None and stop():
                     raise MergeError("остановлено")
                 if packet.dts is None and packet.pts is None:
@@ -725,14 +742,14 @@ def merge(picture: Path, tracks: list[Track], target: Path, *, stop=None) -> flo
                     packet.pts -= int(round(origin / packet.time_base))
                 if packet.dts is not None:
                     packet.dts -= int(round(origin / packet.time_base))
-                packet.stream = vout
+                packet.stream = subouts.get(packet.stream.index, vout)
                 out.mux(packet)
             while q < len(queue):
                 if stop is not None and stop():
                     raise MergeError("остановлено")
                 _mux_sound(out, aouts[queue[q][1]], queue[q])
                 q += 1
-        check(part, len(tracks), length)
+        check(part, len(tracks), length, len(subouts))
         if stop is not None and stop():
             raise MergeError("остановлено")
         os.replace(part, target)
@@ -756,17 +773,21 @@ def _mux_sound(out, stream, item) -> None:
     out.mux(packet)
 
 
-def check(path: Path, tracks: int, length: float) -> None:
-    """The file made: one picture, ``tracks`` sound tracks, about the picture's length, sound decodable at its end."""
+def check(path: Path, tracks: int, length: float, subtitles: int = 0) -> None:
+    """The file made: decodable picture and sound, ``tracks`` audio streams and about the picture's length."""
     import av
     try:
         with av.open(str(path)) as box:
+            if len(box.streams.subtitles) != subtitles:
+                raise MergeError("в собранном файле потеряны субтитры")
             if len(box.streams.video) != 1 or len(box.streams.audio) != tracks:
                 raise MergeError(f"в собранном файле не те дорожки: видео {len(box.streams.video)}, "
                                  f"звука {len(box.streams.audio)} из {tracks}")
             have = float(box.duration / av.time_base) if box.duration else 0.0
             if length and have < length - 2:
                 raise MergeError(f"собранный файл короче видео: {have:.0f} с из {length:.0f}")
+            if not any(True for packet in _first(box.demux(box.streams.video[0]), 300) for _frame in packet.decode()):
+                raise MergeError("видео в собранном файле не читается")
             heard = set()                            # every sound track decodes near the end
             box.seek(int(max(0.0, have - 30) * av.time_base))
             for packet in _first(box.demux(*box.streams.audio), 4000):
@@ -873,6 +894,118 @@ def title_of(group: str) -> str:
     return text
 
 
+@dataclass
+class PictureQuality:
+    width: int = 0
+    height: int = 0
+    codec: str = ""
+    format: str = ""
+    fps: float = 0.0
+    seconds: float = 0.0
+    bitrate: int = 0
+    overlay: int = 0        # explicit video-stream flags only: marked, unknown, or explicitly clean
+    subtitles: bool = False
+    extra: bool = False
+    audio_count: int = 0
+
+
+def _legacy_video_rate(box, video, seconds: float) -> int:
+    """Conservative comparison floor for a large MKV with no per-track stats. No frames decoded."""
+    import av
+    rates = []
+    for fraction in (0.2, 0.5, 0.8):
+        start = (video.start_time or 0) * video.time_base + seconds * fraction
+        stop = start + 2
+        try:
+            box.seek(int(start / video.time_base), stream=video)
+        except (OSError, av.FFmpegError):
+            return 0
+        size = 0
+        began = None
+        for packet in itertools.islice(box.demux(video), 512):
+            if packet.pts is None:
+                continue
+            when = float(packet.pts * packet.time_base)
+            if when >= stop:
+                break
+            if when >= start:
+                began = when if began is None else min(when, began)
+                size += packet.size
+        else:
+            return 0
+        if began is None or began > start + 0.2 or not size:
+            return 0
+        rates.append(size * 4)       # bytes in two seconds -> bits per second
+    # Require a strong gain even over the busiest sampled section. Never use this estimate
+    # as evidence for a challenger: its own bitrate must be known.
+    return int(1.25 * max(rates))
+
+
+def _picture_quality(path: Path, *, legacy: bool = False) -> PictureQuality:
+    import av
+    try:
+        with av.open(str(path)) as box:
+            if not box.streams.video:
+                return PictureQuality()
+            video = box.streams.video[0]
+            ctx = video.codec_context
+            tags = {k.upper(): v.strip().lower() for k, v in video.metadata.items()}
+            flags = [tags.get(key) for key in ("HARDSUB", "WATERMARK")]
+            marked = any(value in ("1", "yes", "true") for value in flags)
+            clean = all(value in ("0", "no", "false") for value in flags)
+            seconds = float(video.duration * video.time_base) if video.duration else 0.0
+            if not seconds and tags.get("DURATION"):
+                try:
+                    hours, minutes, secs = map(float, tags["DURATION"].split(":"))
+                    seconds = hours * 3600 + minutes * 60 + secs
+                except ValueError:
+                    pass
+            bps = tags.get("BPS", "")
+            bitrate = int(bps) if bps.isdecimal() else int(ctx.bit_rate or 0)
+            byte_count = tags.get("NUMBER_OF_BYTES", "")
+            if not bitrate and seconds > 0 and byte_count.isdecimal():
+                bitrate = int(int(byte_count) * 8 / seconds)
+            # Older small MKVs often have no per-stream stats. Count compressed video packets
+            # only when the entire input is cheap to read. Never use container bitrate as video bitrate.
+            if not bitrate and seconds > 0 and path.stat().st_size <= 8 * 1024 * 1024:
+                bitrate = int(sum(packet.size for packet in box.demux(video)) * 8 / seconds)
+            elif (not bitrate and legacy and seconds >= 12 and not box.streams.subtitles and
+                  box.format.name.startswith("matroska")):
+                bitrate = _legacy_video_rate(box, video, seconds)
+            return PictureQuality(ctx.width, ctx.height, ctx.name, ctx.format.name if ctx.format else "",
+                                  float(video.average_rate or 0), seconds, bitrate, int(clean) - int(marked),
+                                  bool(box.streams.subtitles), has_extra(box.streams, box.format.name),
+                                  len(box.streams.audio))
+    except (av.FFmpegError, OSError, ValueError, OverflowError):
+        return PictureQuality()
+
+
+def has_extra(streams, format_name: str) -> bool:
+    """A file with streams the assembled MKV would not carry (a second picture, attachments): its file is kept.  (v5.44.222)
+    A «data» stream of an MPEG-TS — the timed ID3 of an HLS stream — is no content: the picture of a series from HLS
+    («Чёрный клевер» 59, Crunchyroll's 1080p) stayed in «Озвучка Crunchyroll» after it was put into the episode's MKV,
+    a second episode 59 of the series."""
+    videos = sum(1 for st in streams if st.type == "video")
+    return videos > 1 or any(st.type not in ("audio", "video", "subtitle")
+                             and not (st.type == "data" and "mpegts" in str(format_name or "").split(","))
+                             for st in streams)
+
+
+def _upgrade(old: PictureQuality, new: PictureQuality, preferred: bool, cleaner: int = 0) -> bool:
+    """``cleaner`` (v5.44.208): 1 — the old picture has a logo or hardsubs the new one of its size has not
+    (``core/video_overlay``), -1 — the other way, 0 — no telling."""
+    if old.subtitles or new.width < old.width or new.height < old.height or new.overlay < old.overlay or cleaner < 0:
+        return False
+    if (new.overlay == 1 and old.overlay < 1) or new.height > old.height or new.width > old.width or cleaner > 0:
+        return True
+    # A resolver-selected original edition may deliberately have a different length.
+    if preferred and old.seconds and new.seconds and abs(old.seconds - new.seconds) > 1.5:
+        return True
+    return bool(new.codec == old.codec and new.format == old.format and old.fps and
+                abs(new.fps / old.fps - 1) < 0.01 and old.seconds and new.seconds and
+                abs(new.seconds - old.seconds) <= 1.5 and old.bitrate and new.bitrate >= 1.35 * old.bitrate)
+
+
 def _height(path: Path) -> int:
     import av
     try:
@@ -913,6 +1046,40 @@ def _prints_place(folder: Path, path: Path) -> Path:
     return folder / ".lb" / "prints" / f"{name.hexdigest()[:16]}.npz"
 
 
+def _look_place(folder: Path, path: Path) -> Path:
+    """Where the look of a file's picture for marks burned into it (``core/video_overlay``) is kept."""
+    prints = _prints_place(folder, path)
+    return prints.with_name(prints.stem + ".overlay.npz")
+
+
+def _dirt(folder: Path, quality: dict, *, stem: str, say, stop) -> tuple[dict, dict]:
+    """(v5.44.208) Pictures of one size compared for what is burned into them (a studio's logo, hardsubs): ``worse`` —
+    {(a, b): 1 when a has a mark b has not, -1 the other way}; ``dirt`` — {path: how many pictures of its size are
+    cleaner than it}.  Only sizes with two pictures or more are looked at (one look per file, kept)."""
+    from core import video_overlay
+    sizes: dict = {}
+    for path, q in quality.items():
+        if q.height:
+            sizes.setdefault((q.height, q.width), []).append(path)
+    worse: dict = {}
+    dirt: dict = {}
+    for group in sizes.values():
+        if len(group) < 2:
+            continue
+        looks = {path: video_overlay.look(path, stop=stop, cache=_look_place(folder, path)) for path in group}
+        for a in group:
+            for b in group:
+                if a != b:
+                    worse[(a, b)] = video_overlay.dirtier(looks[a], looks[b])
+            cleaner = [b for b in group if worse.get((a, b)) == 1]
+            dirt[a] = len(cleaner)
+            if cleaner:
+                say(f"{stem}: на картинке {a.parent.name}/{a.name} есть знак или надпись "
+                    f"{video_overlay.where(looks[a], looks[cleaner[0]])}, которых нет у {cleaner[0].parent.name}/"
+                    f"{cleaner[0].name} того же размера")
+    return worse, dirt
+
+
 def prune_empty_folder(path: Path, *, deferred: set | None = None) -> None:
     """An empty release folder can be reused by another episode still downloading."""
     if deferred is not None:
@@ -928,74 +1095,114 @@ def prune_empty_folder(path: Path, *, deferred: set | None = None) -> None:
 def merge_episode(folder: Path, stem: str, files: list, *, say, stop, prefer: Path | str | None = None,
                   lent: bool = False, empty_folders: set | None = None) -> dict:
     """«<stem>.mkv» in the series folder: the voice-overs' files of one episode (``files``: [(track name, path)]) put
-    into it — beside the ones it has.  The picture: ``prefer`` (one of ``files``: the original's cut chosen by
-    ``video_dubs.Resolver.roles`` — it replaces the file's picture, its sound the track of the same name), otherwise
-    the largest of them (the file's own one when equal).  A voice-over whose picture is another video stays a file of
-    its own.  Its files put in are removed after the new file is checked.  (v5.44.150) ``lent`` — ``prefer`` gives its
-    picture alone (a release whose voice-over was not asked for): its sound is no track; the episode's file is made
-    anew on it even when no voice-over is added, and its file is removed after.  {"merged": [names], "kept": [(name,
-    why)], "file": path or "", "picture": the file its picture came from, "repictured": the file got another
-    picture, "refused": the lent picture was not taken (it fits nothing there)}."""
+    into it beside the ones it has. Compare measured dimensions, explicit overlay flags and video-stream
+    bitrates for like encodes. Keep ties and protect existing subtitle timing. A replacement must match
+    the existing picture. If a candidate fails, the next one can still supply the picture and compatible audio.
+    A voice-over whose picture is another video stays a file of its own. A lent picture contributes no audio.
+    The inputs used are removed after the new file is checked.
+    """
     target = folder / f"{stem}.mkv"
     had = tracks_in(target) if target.is_file() else []
+    if target.is_file() and not had:
+        raise MergeError("дорожки общего файла не читаются")
     had_keys = {dub_key(name) for name in had}
     chosen = Path(prefer) if prefer and Path(prefer).is_file() and Path(prefer) != target else None
     lone = chosen if lent else None                      # gives the picture, no track
-    fresh = [(name, Path(path)) for name, path in files if dub_key(name) not in had_keys and Path(path) != lone]
-    chosen_name = next((name for name, path in files if chosen is not None and Path(path) == chosen), None)
-    if lone is not None:
-        chosen_name = None
-    elif chosen_name is None:
+    inputs = [(name, Path(path)) for name, path in files if Path(path) not in (lone, target)]
+    fresh = [(name, path) for name, path in inputs if dub_key(name) not in had_keys]
+    if chosen is not None and lone is None and not any(Path(path) == chosen for _name, path in files):
         chosen = None
     result = {"merged": [], "kept": [], "file": "", "repictured": False, "refused": False}
     if not fresh and chosen is None:
         return result
-    sources = ([(target, True)] if had else []) + [(path, False) for _name, path in fresh]
-    picture = chosen if chosen is not None else max(sources, key=lambda s: (_height(s[0]), s[1]))[0]
     if stop():
         raise MergeError("остановлено")
-    # one voice-over and no file yet: nothing to match to its picture — its prints (every frame read: a minute or two
-    # an episode) are not made now (owner, 02.11.2026: a season of one voice-over «скачался», and the next one in
-    # the queue waited for 25 such readings); a voice-over added later reads them then
-    alone = not had and len(fresh) == 1 and fresh[0][1] == picture
-    base = None if alone else prints_of(picture, stop=stop, cache=_prints_place(folder, picture))
-    tracks: list[Track] = []
+    candidates = dict.fromkeys(path for _name, path in inputs)
     if had:
-        fit = None
-        if picture != target:
-            try:
+        candidates.setdefault(target)
+    if chosen is not None:
+        candidates.setdefault(chosen)
+    quality = {path: _picture_quality(path, legacy=path == target) for path in candidates}
+    old = quality.get(target, PictureQuality())
+    if had and not old.height:
+        raise MergeError("картинка общего файла не читается")
+    if old.extra:
+        raise MergeError("в общем файле есть дополнительные потоки; исходные файлы сохранены")
+    worse, dirt = _dirt(folder, quality, stem=stem, say=say, stop=stop)
+    # the bitrate of fresh pictures of a size tells only between encodes of one codec and pixel format
+    kinds: dict = {}
+    for q in quality.values():
+        kinds.setdefault((q.height, q.width), set()).add((q.codec, q.format))
+
+    def rank(path):
+        q = quality[path]
+        same_kind = (q.codec, q.format) == (old.codec, old.format) if had else len(kinds[(q.height, q.width)]) == 1
+        rate = q.bitrate if same_kind else 0
+        chosen_cut = path == chosen and (not had or (q.seconds and old.seconds and abs(q.seconds - old.seconds) > 1.5))
+        return q.overlay, bool(chosen_cut), q.height, q.width, -dirt.get(path, 0), rate, path == chosen
+
+    ranked = sorted((path for path, q in quality.items() if q.height and
+                     (not had or path == target or _upgrade(old, q, path == chosen, worse.get((target, path), 0)))),
+                    key=rank, reverse=True)
+    if had:
+        ranked = [path for path in ranked if path != target] + [target]
+    lender_lower = lone is not None and 0 < quality[lone].height < old.height
+    if lender_lower:
+        say(f"{stem}: высота выбранной картинки {quality[lone].height}p, у общего файла {old.height}p")
+    for picture in ranked:
+        # A single new voice-over can be muxed directly. Its full frame scan can wait until there is another dub.
+        alone = not had and len(fresh) == 1 and fresh[0][1] == picture
+        try:
+            base = None if alone else prints_of(picture, stop=stop, cache=_prints_place(folder, picture))
+            fit = None
+            if had and picture != target:
                 fit = align(base, prints_of(target, stop=stop, cache=_prints_place(folder, target), keys=True),
                             Detail(target, stop))
-            except MergeError as exc:                    # the larger picture is another video: the file's own stays
-                if str(exc) == "остановлено":
-                    raise
-                say(f"{stem}: картинка {picture.name} не совпала с общим файлом ({exc}) — оставляю картинку общего файла")
-                picture = target
-                base = prints_of(target, stop=stop, cache=_prints_place(folder, target))
-        replaced = dub_key(chosen_name) if chosen_name is not None and picture == chosen \
-            and dub_key(chosen_name) in had_keys else None
-        tracks += [Track(chosen, name) if dub_key(name) == replaced  # its sound — from the picture's file now
-                   else Track(target, name, fit=fit, index=n) for n, name in enumerate(had)]
+                q = quality[picture]
+                planned_cut = picture == chosen and q.seconds and old.seconds and abs(q.seconds - old.seconds) > 1.5
+                if not planned_cut:
+                    first = fit.pieces[0]
+                    offset = first.start + first.shift - float(base.times[0])
+                    if len(fit.pieces) != 1 or abs(offset) > 0.5 or (
+                            q.seconds and old.seconds and abs(q.seconds - old.seconds) > 1.5):
+                        raise MergeError("для замены картинки нужен тот же монтаж")
+        except MergeError as exc:
+            if str(exc) == "остановлено" or picture == target:
+                raise
+            say(f"{stem}: картинка {picture.name} не подошла ({exc})")
+            continue
+        break
+    else:
+        raise MergeError("нет читаемой картинки для сборки")
+
+    tracks = [Track(target, name, fit=fit, index=n) for n, name in enumerate(had)]
     for name, path in fresh:
         if stop():
             raise MergeError("остановлено")
+        key = dub_key(name)
+        if key in had_keys:
+            continue
         if path == picture:
             tracks.append(Track(path, name))
+            had_keys.add(key)
             continue
         try:
-            fit = align(base, prints_of(path, stop=stop, cache=_prints_place(folder, path), keys=True),
-                        Detail(path, stop))
+            match = align(base, prints_of(path, stop=stop, cache=_prints_place(folder, path), keys=True),
+                          Detail(path, stop))
         except MergeError as exc:
             if str(exc) == "остановлено":
                 raise
             result["kept"].append((name, str(exc)))
             say(f"{stem}: {name} — {exc}; остаётся отдельным файлом")
             continue
-        say(f"{stem}: {name} — {fit.words()}")
-        tracks.append(Track(path, name, fit=fit))
+        say(f"{stem}: {name} — {match.words()}")
+        tracks.append(Track(path, name, fit=match))
+        had_keys.add(key)
     added = [t for t in tracks if t.path != target]
     repictured = bool(had) and picture != target
     result["refused"] = lone is not None and (picture != lone or not tracks)
+    if lender_lower:
+        result["lender_lower"] = True
     if not tracks or (not added and not repictured):     # nothing to put in, and the picture there stays
         return result
     origin = merge(picture, tracks, target, stop=stop)
@@ -1003,22 +1210,19 @@ def merge_episode(folder: Path, stem: str, files: list, *, say, stop, prefer: Pa
     result["file"] = str(target)
     result["picture"] = str(picture)
     result["repictured"] = repictured
-    if lone is not None and picture == lone:             # the lent picture is in the file: its own file goes
-        for gone in (lone, _prints_place(folder, lone)):
+    used = {track.path for track in added}
+    if picture != target:
+        used.add(picture)
+    for path in used:
+        if quality[path].extra or quality[path].audio_count > 1 or (quality[path].subtitles and path != picture):
+            continue                    # the source contains streams absent from the assembled file
+        for gone in (path, _prints_place(folder, path), _look_place(folder, path)):
             try:
                 gone.unlink(missing_ok=True)
             except OSError as exc:
                 say(f"{stem}: {gone.name} не удалён — {exc}")
-        if lone.parent != folder:
-            prune_empty_folder(lone.parent, deferred=empty_folders)
-    for track in added:                                  # the voice-overs' own files: in the new file now
-        for gone in (track.path, _prints_place(folder, track.path)):
-            try:
-                gone.unlink(missing_ok=True)
-            except OSError as exc:
-                say(f"{stem}: {gone.name} не удалён — {exc}")
-        if track.path.parent != folder:
-            prune_empty_folder(track.path.parent, deferred=empty_folders)
+        if path.parent != folder:
+            prune_empty_folder(path.parent, deferred=empty_folders)
     # the new file's picture is the picture's: its prints, on the new file's clock — the next voice-over is matched to
     # them without reading the file again
     if base is not None:
@@ -1076,7 +1280,7 @@ class Merger:
             if self.takes(remote):
                 place = self.folder / remote.group if remote.group else self.folder
                 stem = self.stem(remote)
-                if any((place / f"{stem}{ext}").is_file() for ext in (".mp4", ".ts", ".aac")):
+                if any((place / f"{stem}{ext}").is_file() for ext in SOURCE_EXTS):
                     out.add(stem)
         return out
 
@@ -1100,7 +1304,10 @@ class Merger:
             put_picture(self.folder, stem)
         elif result.get("refused"):
             say(f"{stem}: картинка «{title_of(lender['group'])}» не подошла к серии — остаётся прежняя")
-            put_picture(self.folder, stem, lender["group"], "refused")
+            if result.get("lender_lower"):
+                put_picture(self.folder, stem)
+            else:
+                put_picture(self.folder, stem, lender["group"], "refused")
             if (self.folder / f"{stem}.mkv").is_file():
                 for gone in (lent, _prints_place(self.folder, lent)):
                     try:
@@ -1128,7 +1335,7 @@ class Merger:
             if stems is not None and stem not in stems:
                 continue
             place = self.folder / remote.group if remote.group else self.folder
-            path = next((place / f"{stem}{ext}" for ext in (".mp4", ".ts", ".aac") if (place / f"{stem}{ext}").is_file()),
+            path = next((place / f"{stem}{ext}" for ext in SOURCE_EXTS if (place / f"{stem}{ext}").is_file()),
                         None)                    # «.aac»: a voice-over's sound alone (``core/cvh_sound``)
             if path is not None:
                 episodes.setdefault(stem, []).append((self.title(remote), path))
@@ -1144,14 +1351,14 @@ class Merger:
             chosen = getattr(self, "pictures", {}).get(stem)
             if chosen is not None:
                 place = self.folder / chosen.group if chosen.group else self.folder
-                prefer = next((place / f"{stem}{ext}" for ext in (".mp4", ".ts") if (place / f"{stem}{ext}").is_file()), None)
+                prefer = next((place / f"{stem}{ext}" for ext in SOURCE_VIDEO_EXTS if (place / f"{stem}{ext}").is_file()), None)
             # (v5.44.150) a picture lent by a release whose voice-over was not asked for (``.lb/picture.json``: kept
             # between the runs — a download stopped half-way goes on the same): its file gives the picture alone
             lender = lenders.get(stem)
             lent = None
             if lender is not None and lender["state"] == "wanted":
                 place = self.folder / lender["group"]
-                lent = next((place / f"{stem}{ext}" for ext in (".mp4", ".ts") if (place / f"{stem}{ext}").is_file()), None)
+                lent = next((place / f"{stem}{ext}" for ext in SOURCE_VIDEO_EXTS if (place / f"{stem}{ext}").is_file()), None)
                 if lent is not None and any(dub_key(title_of(lender["group"])) == dub_key(name)
                                             for name in self.tracks(self.folder / f"{stem}.mkv")):
                     lent = None                  # its voice-over is in the file already: a voice-over as any other
@@ -1175,8 +1382,10 @@ class Merger:
                 done += 1
                 count = len(self.tracks(Path(result["file"])))
                 if result.get("repictured"):
-                    whose = title_of(lender["group"]) if lent is not None and not result.get("refused") else \
-                        self.title(chosen) if chosen is not None else ""
+                    picture = Path(result["picture"])
+                    whose = next((name for name, path in files if path == picture), "")
+                    if picture == lent:
+                        whose = title_of(lender["group"])
                     say(f"{stem}: картинка общего файла теперь — от «{whose}»" if whose
                         else f"{stem}: картинка общего файла заменена")
                 elif lent is not None and not result.get("refused"):
